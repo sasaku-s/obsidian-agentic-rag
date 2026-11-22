@@ -1,0 +1,92 @@
+[
+  {
+    "id": "ret-01",
+    "category": "英文术语",
+    "question": "InjectedState 怎么防止越权？",
+    "expected_titles": ["03 自定义 State 与防越权注入", "JSON Schema", "Obsidian Agentic RAG 实战（LangGraph + Chroma）"]
+  },
+  {
+    "id": "ret-02",
+    "category": "英文术语",
+    "question": "recursion_limit 是干嘛用的？",
+    "expected_titles": ["04 生产级最小 Agent 完整模板", "Obsidian Agentic RAG 实战（LangGraph + Chroma）"]
+  },
+  {
+    "id": "ret-03",
+    "category": "英文术语",
+    "question": "checkpointer 和 thread_id 为什么缺一不可？",
+    "expected_titles": ["02 多轮记忆与用户隔离", "00 总览：LangGraph 三步核心骨架"]
+  },
+  {
+    "id": "ret-04",
+    "category": "同义改写",
+    "question": "资料切得太碎会有什么问题？",
+    "expected_titles": ["Chunk", "笔记库问答：RAG 全流程"]
+  },
+  {
+    "id": "ret-05",
+    "category": "英文术语",
+    "question": "Chroma 的 query 和 get 返回结构有什么区别？",
+    "expected_titles": ["Chroma", "Chroma 实战练习", "Chroma练习详解"]
+  },
+  {
+    "id": "ret-06",
+    "category": "中文概念",
+    "question": "为什么不能把 BM25 分数和余弦相似度直接相加？",
+    "expected_titles": ["混合检索", "笔记库问答：RAG 全流程"]
+  },
+  {
+    "id": "ret-07",
+    "category": "中文概念",
+    "question": "Rerank 为什么要放在召回之后、父子块扩展之前？",
+    "expected_titles": ["Rerank"]
+  },
+  {
+    "id": "ret-08",
+    "category": "中文概念",
+    "question": "余弦距离和余弦相似度怎么换算？",
+    "expected_titles": ["余弦相似度", "向量数据库"]
+  },
+  {
+    "id": "ret-09",
+    "category": "工程排错",
+    "question": "JSON Schema 里把 string 写成 str 会怎样？",
+    "expected_titles": ["JSON Schema"]
+  },
+  {
+    "id": "ret-10",
+    "category": "工程排错",
+    "question": "call.function.arguments 为什么不能直接用方括号取值？",
+    "expected_titles": ["call", "工具调用"]
+  },
+  {
+    "id": "ret-11",
+    "category": "英文术语",
+    "question": "高危操作怎么用 interrupt 和 Command resume 实现人工审批？",
+    "expected_titles": ["04 生产级最小 Agent 完整模板", "Obsidian Agentic RAG 实战（LangGraph + Chroma）"]
+  },
+  {
+    "id": "ret-12",
+    "category": "同义改写",
+    "question": "同一个用户连发两条消息怎么防止状态互相覆盖？",
+    "expected_titles": ["04 生产级最小 Agent 完整模板", "get_lock 函数解剖", "锁：为什么又需要锁"]
+  },
+  {
+    "id": "ret-13",
+    "category": "工程排错",
+    "question": "建索引和查询用了不同的 Embedding 模型会怎样？",
+    "expected_titles": ["Embedding", "笔记库问答：RAG 全流程"]
+  },
+  {
+    "id": "ret-14",
+    "category": "工程排错",
+    "question": "增量同步时为什么不能只用内容哈希当 Chroma 的 id？",
+    "expected_titles": ["Chroma练习详解", "Chroma 实战练习"]
+  },
+  {
+    "id": "ret-15",
+    "category": "中文概念",
+    "question": "LangGraph 最小 ReAct 循环固定有哪几步？",
+    "expected_titles": ["01 最小 ReAct 循环", "00 总览：LangGraph 三步核心骨架"]
+  }
+]

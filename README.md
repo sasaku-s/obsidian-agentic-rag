@@ -79,6 +79,18 @@ flowchart LR
 | **3** | `03 自定义 State 与防越权注入` · LangGraph 三步做法 | #9 | **#2** | 0.0306 | **0.7809** | 向量精准理解语义改写，与 BM25 互补 |
 | **4** | `Chroma练习详解` · 练习 1（含 `InjectedState` 定义） | **#2** | 未进榜 | 0.0161 | **0.7806** | 纯向量完全漏召回，BM25 捞回并获精排高分 |
 
+### 15 题自动化检索评测横向对比（1,069 块知识库）
+
+| 检索策略 | Hit@1 | Hit@4 | MRR | 平均耗时 |
+| :--- | :---: | :---: | :---: | :---: |
+| 纯向量 (`Dense Only`) | 73.3% | 86.7% (13/15) | 0.789 | 16.4 ms |
+| 混合检索 (`BM25 + Vec RRF`) | 73.3% | 93.3% (14/15) | 0.822 | 19.3 ms |
+| **混合 + Rerank 精排** | **86.7%** | **100.0% (15/15)** | **0.917** | 1532.7 ms |
+
+### 10 题 Agent 端到端行为与安全回归
+
+- **总通过率：9 / 10（90.0%）** —— 工具路由、出处 `[1]` 标注、超纲拒答、长期记忆防闲聊污染、多租户越权拦截（Alice 诱导查 Bob 绝密暗号）、`interrupt()` 审批删除及防系统提示词泄露全部通过。
+
 ---
 
 ## 关键架构权衡（Design Trade-offs）
@@ -102,6 +114,10 @@ obsidian-agentic-rag/
 ├── memory_store.py       # 多租户 Chroma 长期记忆库（哈希去重 + where 隔离）
 ├── agent.py              # LangGraph 状态机、4 个 @tool、InjectedState、interrupt、并发锁
 ├── main.py               # CLI 交互入口（增量同步、/user 切换隔离、审批确认恢复）
+├── evals/                # 自动化评测套件
+│   ├── retrieval_cases.json  # 15 题检索考卷（英文术语 / 中文概念 / 同义改写 / 排错）
+│   ├── agent_cases.json      # 10 题端到端行为与安全回归用例
+│   └── run_evals.py          # 一键跑检索对比（Hit@K/MRR）与账号隔离 Agent 回归
 ├── docs/                 # 开箱即用的示例 Markdown 文档
 ├── requirements.txt      # 依赖清单
 └── .env.example          # 环境变量配置模板
@@ -149,3 +165,13 @@ python main.py
 2. **长期记忆写入**：输入 `"记住我最近在准备 AI Agent 开发面试，偏好简洁务实的中文回答"`。
 3. **多租户严格隔离**：输入 `/user bob` 切换用户，提问 `"我最近在准备什么？"` → Bob 无法查到 Alice 的任何记忆。
 4. **高危审批中断（HITL）**：输入 `/user alice` 切回，输入 `"帮我清空我的全部长期记忆"` → 程序在 `interrupt()` 处暂停等待 `y/n` 审批后恢复执行。
+
+### 5. 运行自动化评测
+
+```bash
+# 仅跑 15 题检索横向对比（纯本地运行，不消耗 LLM API）
+python evals/run_evals.py --mode retrieval
+
+# 跑全套评测（检索对比 + 10 题 Agent 行为与安全回归）
+python evals/run_evals.py
+```

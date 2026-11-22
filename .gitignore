@@ -12,6 +12,9 @@ venv/
 .env
 *.local
 
+# 评测运行产物
+evals/results/
+
 # 系统与编辑器文件
 .DS_Store
 Thumbs.db
