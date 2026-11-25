@@ -1,6 +1,7 @@
 # 向量库与本地模型缓存（切勿提交个人知识库数据与大体积权重）
 chroma_db/
 models/
+data/
 
 # Python 缓存与虚拟环境
 __pycache__/
@@ -20,3 +21,6 @@ evals/results/
 Thumbs.db
 .vscode/
 .idea/
+
+# 本地双击启动脚本（含本机绝对路径）
+*.bat

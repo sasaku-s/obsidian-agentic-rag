@@ -51,7 +51,7 @@ def rerank_hits(query: str, candidates: list[dict], top_k: int) -> list[dict]:
         model = get_reranker()
         # 交叉编码器的输入格式：[(问题, 候选文本1), (问题, 候选文本2), ...]
         pairs = [(query, item["content"]) for item in candidates]
-        scores = model.predict(pairs)
+        scores = model.predict(pairs,show_progress_bar=False)
 
         scored = []
         for item, score in zip(candidates, scores):

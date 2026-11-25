@@ -31,6 +31,9 @@ EXCLUDE_FILES = {"开发名词索引", "索引", "速查索引", "每日总结�
 # Chroma 向量库本地持久化目录
 CHROMA_DIR = PROJECT_DIR / "chroma_db"
 
+# 运行时用户数据目录（联网开关 web.json、对话压缩归档 archive/）
+DATA_DIR = PROJECT_DIR / "data"
+
 # 本地 Embedding / Rerank 模型缓存目录（可通过 MODEL_CACHE_DIR 复用本机已有缓存）
 MODEL_CACHE_DIR = Path(os.environ.get("MODEL_CACHE_DIR", str(PROJECT_DIR / "models")))
 
@@ -62,3 +65,8 @@ LLM_TIMEOUT = 30.0           # 单次请求超时 30 秒，防止外部接口卡
 LLM_MAX_RETRIES = 2          # 遇到网络抖动自动重试 2 次
 MAX_HISTORY_MESSAGES = 20    # 每次发给模型最多保留最近 20 条消息，防止爆 Token
 RECURSION_LIMIT = 10         # LangGraph 单轮最多走 10 步，防止模型死循环调工具
+
+# ==================== 【块 5】上下文滚动摘要压缩配置 ====================
+COMPRESS_TRIGGER_CHARS = 12000  # 历史总字数超过该阈值时触发摘要压缩
+COMPRESS_KEEP_TURNS = 4         # 压缩后保留最近 4 轮完整原文（按用户消息切分）
+SUMMARY_HARD_CAP = 2000         # 摘要正文硬上限，防止摘要自己越滚越大

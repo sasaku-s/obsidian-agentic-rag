@@ -1,13 +1,14 @@
 # Obsidian Agentic RAG · 生产级知识库问答与多租户长期记忆 Agent
 
 > 基于 **LangGraph + Chroma + BM25 + CrossEncoder Rerank** 构建的端到端 **Agentic RAG** 系统。  
-> 打通“**增量知识库同步 → 三阶段混合检索与精排 → 状态机工具自主编排 → 多租户长期记忆隔离 → 高危操作人工审批中断**”完整闭环，面向真实生产环境的安全性、并发性与可观测性设计。
+> 打通“**增量知识库同步 → 三阶段混合检索与精排 → 滚动摘要压缩 → 状态机工具编排（含受控联网与 SSRF 防护） → 多租户长期记忆隔离 → 高危操作人工审批中断 → 双模式流式输出**”完整闭环，面向真实生产环境的安全性、并发性与低延迟体验设计。
 
 ![Python](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-1C3C3C)
 ![ChromaDB](https://img.shields.io/badge/VectorDB-ChromaDB-FF6F00)
 ![RAG](https://img.shields.io/badge/Retrieval-BM25%20%2B%20Dense%20%2B%20RRF%20%2B%20Rerank-2E7D32)
-![Security](https://img.shields.io/badge/Security-InjectedState%20%2B%20HITL-C62828)
+![Streaming](https://img.shields.io/badge/UX-Dual--Mode%20Streaming%20%2B%20Compression-1565C0)
+![Security](https://img.shields.io/badge/Security-InjectedState%20%2B%20HITL%20%2B%20SSRF%20Guard-C62828)
 
 ---
 
@@ -25,16 +26,18 @@ flowchart LR
     end
 
     subgraph Runtime["运行时编排：LangGraph 状态机 (agent.py)"]
-        U["用户输入 + 后端注入 user_id"] --> GATE["chat_turn<br>per-thread 并发锁 + recursion_limit"]
-        GATE --> M["model 节点<br>DeepSeek + 滑窗最近 20 条 + 耗时日志"]
+        U["用户输入 + 后端注入 user_id"] --> GATE["chat_turn / chat_turn_stream<br>per-thread 并发锁 + recursion_limit"]
+        GATE --> COMP["compress 节点<br>超阈值安全切分 + 归档 + RemoveMessage"]
+        COMP --> M["model 节点<br>DeepSeek + 动态规则 + 摘要注入"]
         M -->|工具决策| T["ToolNode<br>自动注入 InjectedState + 异常兜底"]
-        M -->|直接生成| OUT["带 [1][2] 出处标注的最终回答"]
+        M -->|直接生成| OUT["流式逐字输出 + [1][2] 出处标注"]
         T --> M
     end
 
     T -->|search_obsidian_notes| HYB["三阶段混合检索<br>BM25(20) + Vector(20) -> RRF(12) -> Rerank(4)"]
     HYB -.-> COL_NOTES
     T -->|remember / recall / clear| COL_MEM[("Chroma 集合 2<br>agent_long_term_memory")]
+    T -->|web_search / fetch_page| WEB["受控联网 + SSRF 防护<br>webswitch 限时开关"]
     T -->|高危清空触发| HITL["interrupt() 暂停存档<br>人工 y/n 审批 -> Command(resume=...)"]
     M -.->|短期对话与断点存档| CP[("Checkpointer<br>按 thread_id 隔离")]
 ```
@@ -64,7 +67,18 @@ flowchart LR
 
 ### 5. 生产级稳定性与可观测性防护
 - **细粒度并发控制**：`get_thread_lock(thread_id)` 双层锁设计（全局门卫锁 + 会话级专属锁），实现“同会话严格排队防状态覆写、不同用户高并发互不阻塞”。
-- **熔断与兜底**：`recursion_limit=10` 防止 Agent 死循环耗尽 Token；`ToolNode(handle_tool_errors=True)` 将工具异常转为反馈消息交由模型自愈；`ChatOpenAI(timeout=30.0, max_retries=2)` 防外部接口雪崩；最近 20 条消息滑窗防上下文溢出；内置 `perf_counter` 毫秒级耗时日志。
+- **熔断与兜底**：`recursion_limit=10` 防止 Agent 死循环耗尽 Token；`ToolNode(handle_tool_errors=True)` 将工具异常转为反馈消息交由模型自愈；`ChatOpenAI(timeout=30.0, max_retries=2)` 防外部接口雪崩；内置 `perf_counter` 毫秒级耗时日志，统一落盘 `data/agent.log` 并静音第三方库刷屏。
+
+### 6. 上下文滚动摘要压缩（`compression.py` + `compress` 节点）
+- **安全边界切分**：对话字数超过 `COMPRESS_TRIGGER_CHARS`（12,000）时，只在 `HumanMessage` 边界切分，绝不从中间劈开 `tool_calls` 与 `ToolMessage` 协议对。
+- **失败安全归档**：保留最近 4 轮原文，更早对话由未绑定工具的 `base_llm` 滚动合并进 `AgentState["summary"]` 并先归档至 `data/users/<user_id>/archive/YYYY-MM-DD.jsonl`，全部成功后才通过 `RemoveMessage` 清理旧消息；任意一步异常自动保留原历史。
+
+### 7. 受控联网检索与 SSRF 防护（`webswitch.py` + `webtools.py`）
+- **代码级联网开关**：默认关闭，仅由用户通过 `/web on [分钟]`（默认 60 分钟自动过期）或 `/web off` 控制，模型没有任何工具能自行开启；状态按用户隔离原子写入，文件异常时默认安全关闭。
+- **SSRF 与间接注入防护**：`check_url` 仅放行 `http/https`，经 `socket.getaddrinfo` + `ip.is_global` 拒绝一切回环、内网与保留地址（含 301/302 重定向二次校验）；单页限制 1MB / 6,000 字，并用强边界标记包裹网页内容防止间接提示词注入。
+
+### 8. 双模式流式输出（`chat_turn_stream`）
+- **实时工具进度 + 打字机输出**：基于 `app.stream(..., stream_mode=["updates", "messages"])` 实现工具调用实时提示，并按 `langgraph_node == "model"` 严格过滤，避免把 `compress` 摘要或检索原文刷到终端，同时完整兼容 `interrupt()` 审批中断与 `Command(resume=...)` 恢复。
 
 ---
 
@@ -112,8 +126,11 @@ obsidian-agentic-rag/
 ├── reranker.py           # BAAI/bge-reranker-base 交叉编码器精排（带自动降级）
 ├── knowledge_base.py     # MD5 增量同步 + BM25/向量双路召回 + RRF + Rerank
 ├── memory_store.py       # 多租户 Chroma 长期记忆库（哈希去重 + where 隔离）
-├── agent.py              # LangGraph 状态机、4 个 @tool、InjectedState、interrupt、并发锁
-├── main.py               # CLI 交互入口（增量同步、/user 切换隔离、审批确认恢复）
+├── compression.py        # 失败安全上下文滚动摘要压缩与 JSONL 归档
+├── webswitch.py          # 代码级限时联网开关（防路径穿越 + 原子写入）
+├── webtools.py           # 受控联网搜索与网页正文提取（SSRF/重定向防护 + 防注入包裹）
+├── agent.py              # LangGraph 状态机、6 个 @tool、InjectedState、interrupt、双模式流式
+├── main.py               # CLI 交互入口（增量同步、/user、/web、流式输出、审批确认）
 ├── evals/                # 自动化评测套件
 │   ├── retrieval_cases.json  # 15 题检索考卷（英文术语 / 中文概念 / 同义改写 / 排错）
 │   ├── agent_cases.json      # 10 题端到端行为与安全回归用例
@@ -161,10 +178,11 @@ python main.py
 
 ### 4. 核心功能验证流程
 
-1. **Agentic RAG 混合检索**：提问 `"InjectedState 怎么防止越权？"` → 触发 BM25 + 向量 + RRF + Rerank，输出带 `[1][2]` 出处的回答。
+1. **Agentic RAG 混合检索与流式输出**：提问 `"InjectedState 怎么防止越权？"` → 实时显示 `[正在调用工具: ...]` 进度，触发 BM25 + 向量 + RRF + Rerank，逐字流式输出带 `[1][2]` 出处的回答。
 2. **长期记忆写入**：输入 `"记住我最近在准备 AI Agent 开发面试，偏好简洁务实的中文回答"`。
 3. **多租户严格隔离**：输入 `/user bob` 切换用户，提问 `"我最近在准备什么？"` → Bob 无法查到 Alice 的任何记忆。
-4. **高危审批中断（HITL）**：输入 `/user alice` 切回，输入 `"帮我清空我的全部长期记忆"` → 程序在 `interrupt()` 处暂停等待 `y/n` 审批后恢复执行。
+4. **高危审批中断（HITL）**：输入 `/user alice` 切回，输入 `"帮我清空我的全部长期记忆"` → 程序在 `interrupt()` 处暂停等待 `y/n` 审批后流式恢复执行。
+5. **受控联网检索**：默认联网关闭时提问最新资讯会提示发送 `/web on`；输入 `/web on 30` 开启限时联网后再提问即可调用公网搜索与网页提取，输入 `/web off` 立即关闭。
 
 ### 5. 运行自动化评测
 

@@ -53,5 +53,6 @@ def embed_query(question: str) -> list[float]:
     vec = get_model().encode(
         QUERY_INSTRUCTION + question,
         normalize_embeddings=True,
+        show_progress_bar=False
     )
     return vec.tolist()
