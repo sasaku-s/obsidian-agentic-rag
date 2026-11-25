@@ -12,14 +12,16 @@
 
 import logging
 import os
+import re
+import sqlite3
 import threading
 import time
 from typing import Annotated
 
-from langchain_core.messages import RemoveMessage, SystemMessage
+from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import MessagesState, START, StateGraph
 from langgraph.prebuilt import InjectedState, ToolNode, tools_condition
 from langgraph.types import Command, interrupt
@@ -28,6 +30,8 @@ import webswitch
 import webtools
 from compression import compress_messages, needs_compression
 from config import (
+    CRAG_MAX_RETRIES,
+    CRAG_MIN_SCORE,
     DATA_DIR,
     LLM_BASE_URL,
     LLM_MAX_RETRIES,
@@ -63,6 +67,8 @@ class AgentState(MessagesState):
     """
     user_id: str
     summary: str
+    crag_retries: int
+    crag_note: str
 
 
 # ==================== 【块 3】定义 4 个工具（连接 Chroma 与 LangGraph 的桥梁） ====================
@@ -127,7 +133,7 @@ def clear_my_memories(
     user_id: Annotated[str, InjectedState("user_id")],
 ) -> str:
     """
-    清空当前登录用户的全部长期记忆（高危操作，执行前会强制暂停等待人工确认）。
+    清空当前登录用户的全部长期记忆（高危操作，执行前会强制暂停等待人工确认,无需口头二次确认，直接调用本工具由系统 interrupt() 弹窗审批）。
     """
     # 触发 LangGraph 断点：整张图在这里就地暂停存档，等外部传入 Command(resume=True/False) 再继续
     approved = interrupt({
@@ -206,6 +212,7 @@ BASE_SYSTEM_PROMPT = (
     "3. 当用户明确要求你记住某条个人信息/偏好时，调用 remember_user_fact；"
     "需要回忆用户背景时，调用 recall_user_facts。\n"
     "4. 表达简洁、务实、直击重点。"
+    "5. 只要用户提出清空全部长期记忆，直接调用 clear_my_memories，由系统弹窗审批，不要自己先口头反问确认。"
 )
 
 
@@ -246,6 +253,9 @@ def call_model(state: AgentState) -> dict:
     summary = state.get("summary", "")
     if summary:
         system_parts.append(f"【早期对话摘要】\n{summary}")
+    crag_note = state.get("crag_note", "")
+    if crag_note:
+        system_parts.append(crag_note)
 
     system_msg = SystemMessage(content="\n\n".join(system_parts))
     recent_messages = state["messages"][-MAX_HISTORY_MESSAGES:]
@@ -260,21 +270,70 @@ def call_model(state: AgentState) -> dict:
     return {"messages": [reply]}
 
 
-# ==================== 【块 5】拼装 LangGraph 状态图（START -> compress -> model <-> tools） ====================
+def route_after_tools(state: AgentState) -> str:
+    """CRAG 裁判：检查刚执行的笔记检索 Rerank 最高分，太低且未重试过则路由去改写重搜。"""
+    if state.get("crag_retries", 0) >= CRAG_MAX_RETRIES:
+        return "model"
+
+    for msg in reversed(state["messages"]):
+        if getattr(msg, "type", "") != "tool":
+            break
+        if getattr(msg, "name", "") == "search_obsidian_notes":
+            scores = [float(s) for s in re.findall(r"Rerank=(-?\d+\.\d+)", str(msg.content))]
+            if scores and max(scores) < CRAG_MIN_SCORE:
+                return "rewrite"
+    return "model"
+
+
+def rewrite_and_rescan(state: AgentState) -> dict:
+    """CRAG 纠错节点：把口语提问改写成更精准的中英文技术关键词，并补搜一次。"""
+    last_user = next(
+        (m.content for m in reversed(state["messages"]) if getattr(m, "type", "") == "human"),
+        "",
+    )
+    rewrite_prompt = (
+        f"用户提问：{last_user}\n"
+        "刚才的笔记库检索精排得分偏低。请提取或改写为 2~4 个更精准的中英文技术关键词（只输出关键词，空格隔开）："
+    )
+    new_query = str(base_llm.invoke([HumanMessage(content=rewrite_prompt)]).content).strip()
+    logger.info("crag_rewrite original=%r -> new_query=%r", last_user, new_query)
+
+    hits = search_notes(query=new_query, top_k=NOTES_TOP_K)
+    if not hits:
+        return {"crag_retries": state.get("crag_retries", 0) + 1}
+
+    extra = "\n\n---\n\n".join(
+        f"[补充{i}] 出处：{h['title']} · {h['section']}\n{h['content']}"
+        for i, h in enumerate(hits, start=1)
+    )
+    return {
+        "crag_retries": state.get("crag_retries", 0) + 1,
+        "crag_note": f"【CRAG 自动改写补充检索（改写词：{new_query}）】\n{extra}",
+    }
+
+
+# ==================== 【块 5】拼装 LangGraph 状态图（START -> compress -> model <-> tools -> rewrite） ====================
 graph = StateGraph(AgentState)
 graph.add_node("compress", compress_context)
 graph.add_node("model", call_model)
 # handle_tool_errors=True：工具抛异常时把错误包装成 ToolMessage 喂回模型，不让整条请求崩掉
 graph.add_node("tools", ToolNode(TOOLS, handle_tool_errors=True))
+graph.add_node("rewrite", rewrite_and_rescan)
 
 graph.add_edge(START, "compress")
 graph.add_edge("compress", "model")
 graph.add_conditional_edges("model", tools_condition)  # 模型要调工具 -> tools；否则 -> END
-graph.add_edge("tools", "model")                       # 工具执行完 -> 回到 model 总结
+graph.add_conditional_edges("tools", route_after_tools, {"rewrite": "rewrite", "model": "model"})
+graph.add_edge("rewrite", "model")
 
 # 短期对话存档器（练习用 InMemorySaver，上线可换成 SqliteSaver / PostgresSaver）
-app = graph.compile(checkpointer=InMemorySaver())
-
+DATA_DIR.mkdir(parents=True,exist_ok=True)
+_CHECKPOINT_CONN=sqlite3.connect(
+    str(DATA_DIR / "checkpoints.db"),
+    check_same_thread=False,
+)
+checkpointer = SqliteSaver(_CHECKPOINT_CONN)
+app=graph.compile(checkpointer=checkpointer)
 
 # ==================== 【块 6】并发锁 + 生产级对外统一入口 ====================
 _THREAD_LOCKS: dict[str, threading.Lock] = {}
@@ -303,7 +362,12 @@ def chat_turn(user_id: str, thread_id: str, user_input: str | Command) -> dict:
     payload = (
         user_input
         if isinstance(user_input, Command)
-        else {"messages": [("user", user_input)], "user_id": user_id}
+        else {
+            "messages": [("user", user_input)],
+            "user_id": user_id,
+            "crag_retries": 0,
+            "crag_note": "",
+        }
     )
 
     lock = get_thread_lock(thread_id)
@@ -323,7 +387,12 @@ def chat_turn_stream(user_id:str,thread_id:str,user_input:str|Command):
     payload=(
         user_input
         if isinstance(user_input,Command)
-        else{"messages":[("user",user_input)],"user_id":user_id}
+        else{
+            "messages":[("user",user_input)],
+            "user_id":user_id,
+            "crag_retries":0,
+            "crag_note":"",
+        }
     )
 
     lock=get_thread_lock(thread_id)
@@ -342,6 +411,8 @@ def chat_turn_stream(user_id:str,thread_id:str,user_input:str|Command):
             elif mode=="updates":
                 if "__interrupt__" in data:
                     yield{"type":"interrupt","info":data["__interrupt__"][0].value}
+                elif "rewrite" in data:
+                    yield{"type":"tool","name":"CRAG自动改写重搜"}
                 elif "model"in data:
                     last_msg=data["model"]["messages"][-1]
                     for tc in getattr(last_msg,"tool_calls",None) or []:

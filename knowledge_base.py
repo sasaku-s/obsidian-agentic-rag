@@ -225,7 +225,12 @@ def _get_bm25_index() -> dict:
     tokenized_corpus = [_tokenize(doc) for doc in docs]
     bm25 = BM25Okapi(tokenized_corpus) if tokenized_corpus else None
 
-    _BM25_CACHE = {"bm25": bm25, "ids": ids, "docs": docs, "metas": metas}
+    by_pos = {(m["source"], m["chunk_index"]): doc for m, doc in zip(metas, docs)}
+    idx_by_id = {cid: m["chunk_index"] for cid, m in zip(ids, metas)}
+    _BM25_CACHE = {
+        "bm25": bm25, "ids": ids, "docs": docs, "metas": metas,
+        "by_pos": by_pos, "idx_by_id": idx_by_id,
+    }
     return _BM25_CACHE
 
 
@@ -290,6 +295,84 @@ def _search_vector(query: str, top_k: int, max_distance: float = NOTES_MAX_DISTA
 
 
 # ==================== 【块 6】混合检索总入口：BM25 + 向量 -> RRF -> Rerank ====================
+def _diversify_by_source(items: list[dict], top_k: int, max_per_source: int = 2) -> list[dict]:
+    """
+    来源多样性控制：防止最终 Top-K 全部被同一篇长笔记霸榜。
+    先按原排序挑选，每篇来源最多占 max_per_source 个名额；不足 top_k 时再从溢出列表补齐。
+    """
+    selected: list[dict] = []
+    overflow: list[dict] = []
+    counts: dict[str, int] = {}
+
+    for item in items:
+        src = item.get("source", "")
+        if counts.get(src, 0) < max_per_source:
+            selected.append(item)
+            counts[src] = counts.get(src, 0) + 1
+            if len(selected) >= top_k:
+                return selected
+        else:
+            overflow.append(item)
+
+    for item in overflow:
+        selected.append(item)
+        if len(selected) >= top_k:
+            break
+    return selected
+
+
+def _expand_neighbors(hits: list[dict], expand_top: int = 2, window: int = 1) -> list[dict]:
+    """
+    精排后相邻块扩展：只对排最前面的 expand_top 条核心块，
+    从内存缓存按 (source, chunk_index ± window) 补齐前后相邻块，防止长代码被腰斩。
+    """
+    index = _get_bm25_index()
+    by_pos = index["by_pos"]
+    idx_by_id = index["idx_by_id"]
+
+    expanded = []
+    for i, item in enumerate(hits):
+        copied = dict(item)
+        if i < expand_top and item["id"] in idx_by_id:
+            src = item["source"]
+            center = idx_by_id[item["id"]]
+            parts = []
+            for pos in range(center - window, center + window + 1):
+                text = by_pos.get((src, pos))
+                if text:
+                    parts.append(text)
+            if parts:
+                copied["content"] = "\n\n".join(parts)
+        expanded.append(copied)
+    return expanded
+
+def _expand_neighbors(hits: list[dict], expand_top: int = 2, window: int = 1) -> list[dict]:
+    """
+    精排后相邻块扩展：只对排最前面的 expand_top 条核心块，
+    从内存缓存按 (source, chunk_index ± window) 补齐前后相邻块。
+    """
+    index = _get_bm25_index()
+    by_pos = index["by_pos"]
+    idx_by_id = index["idx_by_id"]
+
+    expanded = []
+    for i, item in enumerate(hits):
+        copied = dict(item)
+        # 只扩展前 2 条核心结果，避免上下文无脑膨胀 3 倍
+        if i < expand_top and item["id"] in idx_by_id:
+            src = item["source"]
+            center = idx_by_id[item["id"]]
+            parts = []
+            for pos in range(center - window, center + window + 1):
+                text = by_pos.get((src, pos))
+                if text:
+                    parts.append(text)
+            if parts:
+                copied["content"] = "\n\n".join(parts)
+        expanded.append(copied)
+    return expanded
+
+
 def search_notes(
     query: str,
     top_k: int = NOTES_TOP_K,
@@ -351,14 +434,26 @@ def search_notes(
     for c in candidates:
         c["rrf_score"] = round(c["rrf_score"], 4)
 
-    # 第 3 阶段：交给交叉编码器做 Rerank 精排（召回 12 条 -> 精排留 4 条）
-    if use_rerank and len(candidates) > 1:
+    # 第 3 阶段：交给交叉编码器做 Rerank 精排（召回 12 条 -> 精排留 4 条） 
+    # 高置信度短路：BM25第一名和向量第一名重合时，直接跳过rerank。
+    high_confidence=(
+        bool(kw_hits)
+        and bool(vec_hits)
+        and kw_hits[0]["id"]==vec_hits[0]["id"]
+    )
+
+
+
+    if use_rerank and len(candidates) > 1 and not high_confidence:
         top_candidates = candidates[:RERANK_CANDIDATES]
-        final_hits = rerank_hits(query, top_candidates, top_k=top_k)
+        ranked = rerank_hits(query, top_candidates, top_k=len(top_candidates))
+        final_hits = _diversify_by_source(ranked, top_k=top_k, max_per_source=2)
         logger.info(
             "hybrid_search query=%r kw=%d vec=%d rrf=%d -> rerank top=%d",
             query, len(kw_hits), len(vec_hits), len(top_candidates), len(final_hits),
         )
-        return final_hits
-
-    return candidates[:top_k]
+        return _expand_neighbors(final_hits, expand_top=2, window=1)
+    if high_confidence:
+        logger.info("hybrid_search query=%r high_confidence shortcut (skip rerank)", query)
+    diverse_hits = _diversify_by_source(candidates, top_k=top_k, max_per_source=2)
+    return _expand_neighbors(diverse_hits, expand_top=2, window=1)

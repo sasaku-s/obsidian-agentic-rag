@@ -54,6 +54,8 @@ NOTES_MAX_DISTANCE = 0.70    # 向量召回阶段的宽松余弦距离上限（�
 
 ENABLE_RERANK = True         # 是否启用交叉编码器精排（离线或加载失败时会自动降级为 RRF）
 RERANK_MODEL = "BAAI/bge-reranker-base"
+CRAG_MIN_SCORE = 0.30        # Rerank 最高分低于此值，判定为首次检索可能搜偏
+CRAG_MAX_RETRIES = 1         # 单轮最多自动改写重搜 1 次，防止超纲题死循环
 
 MEMORY_TOP_K = 3             # 每次查长期记忆默认返回最相关的 3 条
 MEMORY_MAX_DISTANCE = 0.55   # 长期记忆余弦距离上限（宁缺毋滥，防无关记忆误导模型）

@@ -28,18 +28,20 @@ flowchart LR
     subgraph Runtime["运行时编排：LangGraph 状态机 (agent.py)"]
         U["用户输入 + 后端注入 user_id"] --> GATE["chat_turn / chat_turn_stream<br>per-thread 并发锁 + recursion_limit"]
         GATE --> COMP["compress 节点<br>超阈值安全切分 + 归档 + RemoveMessage"]
-        COMP --> M["model 节点<br>DeepSeek + 动态规则 + 摘要注入"]
+        COMP --> M["model 节点<br>DeepSeek + 动态规则 + 摘要/CRAG注入"]
         M -->|工具决策| T["ToolNode<br>自动注入 InjectedState + 异常兜底"]
+        T -->|Rerank < 0.30| RW["rewrite 节点<br>CRAG 改写关键词重搜"]
+        RW --> M
         M -->|直接生成| OUT["流式逐字输出 + [1][2] 出处标注"]
-        T --> M
+        T -->|高分通过| M
     end
 
-    T -->|search_obsidian_notes| HYB["三阶段混合检索<br>BM25(20) + Vector(20) -> RRF(12) -> Rerank(4)"]
+    T -->|search_obsidian_notes| HYB["混合检索 + 优化<br>BM25(20)+Vec(20)->RRF(12)->短路/Rerank->限2+邻块扩展"]
     HYB -.-> COL_NOTES
     T -->|remember / recall / clear| COL_MEM[("Chroma 集合 2<br>agent_long_term_memory")]
     T -->|web_search / fetch_page| WEB["受控联网 + SSRF 防护<br>webswitch 限时开关"]
     T -->|高危清空触发| HITL["interrupt() 暂停存档<br>人工 y/n 审批 -> Command(resume=...)"]
-    M -.->|短期对话与断点存档| CP[("Checkpointer<br>按 thread_id 隔离")]
+    M -.->|短期对话持久化| CP[("SqliteSaver<br>data/checkpoints.db")]
 ```
 
 ---
@@ -50,7 +52,8 @@ flowchart LR
 针对中文 Embedding 模型在**英文专有名词、函数名、精确标识符**上容易漏召回的痛点，实现了完整的工业级多路召回与精排架构：
 - **双路并行召回**：`jieba` 搜索引擎模式分词 + `BM25Okapi`（Top-20）与 `BAAI/bge-small-zh-v1.5` 归一化余弦向量检索（Top-20）并行执行，共用同一套 `chunk_id`。
 - **RRF 倒数排名融合**：采用 `score += 1 / (60 + rank)` 融合两路名次，彻底规避 BM25 无界正分与余弦距离量纲不同、方向相反的问题。
-- **CrossEncoder 交叉编码器精排与优雅降级**：对 RRF 产出的前 12 条候选使用 `BAAI/bge-reranker-base` 进行 `(query, chunk)` 交互打分并截断输出 Top-4；内置异常捕获，精排层故障时自动无缝降级回 RRF 排序，保障主链路高可用。
+- **CrossEncoder 交叉编码器精排与高置信度短路**：对 RRF 产出的前 12 条候选使用 `BAAI/bge-reranker-base` 进行 `(query, chunk)` 交互打分；当 BM25 第 1 名与向量第 1 名恰好命中同一块时自动短路跳过 Rerank（平均耗时降约 20%~25%），精排异常时自动降级回 RRF。
+- **来源多样性控制与精排后相邻块扩展**：`_diversify_by_source` 限制单篇笔记最多占 2 个名额防止长文霸榜；`_expand_neighbors` 在精排后从内存 `O(1)` 缓存为前 2 条核心块补齐前后相邻块（`chunk_index ± 1`），解决长代码块被切半截的问题且不增加 Rerank 耗时。
 
 ### 2. 零残留 MD5 增量知识库同步
 - **跳过未改动文件**：每块元数据记录文档级 `file_hash`，启动时比对指纹，未修改笔记直接跳过，避免全量重算 Embedding。
@@ -65,9 +68,14 @@ flowchart LR
 ### 4. Human-in-the-Loop 高危操作审批中断
 - 在清空长期记忆等破坏性工具 `clear_my_memories` 中内置 LangGraph **`interrupt()`** 断点：执行到敏感行时图状态就地暂停并持久化存档，返回 `__interrupt__` 审批载荷；待外部人工确认 `y/n` 后，通过 `Command(resume=True/False)` 从暂停行无缝恢复执行。
 
-### 5. 生产级稳定性与可观测性防护
+### 5. 生产级稳定性与 `SqliteSaver` 持久化
+- **对话状态持久化落盘**：使用 `SqliteSaver`（`data/checkpoints.db`，开启 `check_same_thread=False`）保存按 `thread_id` 隔离的短期对话与审批断点，关闭重启后无缝接续上次会话。
 - **细粒度并发控制**：`get_thread_lock(thread_id)` 双层锁设计（全局门卫锁 + 会话级专属锁），实现“同会话严格排队防状态覆写、不同用户高并发互不阻塞”。
 - **熔断与兜底**：`recursion_limit=10` 防止 Agent 死循环耗尽 Token；`ToolNode(handle_tool_errors=True)` 将工具异常转为反馈消息交由模型自愈；`ChatOpenAI(timeout=30.0, max_retries=2)` 防外部接口雪崩；内置 `perf_counter` 毫秒级耗时日志，统一落盘 `data/agent.log` 并静音第三方库刷屏。
+
+### 9. Corrective RAG（CRAG，低分自动改写重搜）
+- **零额外成本质量裁判**：`route_after_tools` 条件边直接读取 `search_obsidian_notes` 返回的最高 `Rerank` 分数，低于 `CRAG_MIN_SCORE (0.30)` 且未重试过时，自动路由至 `rewrite` 节点。
+- **自动改写与防死循环**：`rewrite_and_rescan` 调用 `base_llm` 把口语提问改写为精准中英文技术关键词补搜 1 次，将补充资料写入 `AgentState["crag_note"]` 注入系统上下文；严格锁死 `CRAG_MAX_RETRIES=1` 防止超纲题陷入死循环。
 
 ### 6. 上下文滚动摘要压缩（`compression.py` + `compress` 节点）
 - **安全边界切分**：对话字数超过 `COMPRESS_TRIGGER_CHARS`（12,000）时，只在 `HumanMessage` 边界切分，绝不从中间劈开 `tool_calls` 与 `ToolMessage` 协议对。
@@ -93,17 +101,18 @@ flowchart LR
 | **3** | `03 自定义 State 与防越权注入` · LangGraph 三步做法 | #9 | **#2** | 0.0306 | **0.7809** | 向量精准理解语义改写，与 BM25 互补 |
 | **4** | `Chroma练习详解` · 练习 1（含 `InjectedState` 定义） | **#2** | 未进榜 | 0.0161 | **0.7806** | 纯向量完全漏召回，BM25 捞回并获精排高分 |
 
-### 15 题自动化检索评测横向对比（1,069 块知识库）
+### 15 题自动化检索评测横向对比（1,092 块知识库）
 
 | 检索策略 | Hit@1 | Hit@4 | MRR | 平均耗时 |
 | :--- | :---: | :---: | :---: | :---: |
-| 纯向量 (`Dense Only`) | 73.3% | 86.7% (13/15) | 0.789 | 16.4 ms |
-| 混合检索 (`BM25 + Vec RRF`) | 73.3% | 93.3% (14/15) | 0.822 | 19.3 ms |
-| **混合 + Rerank 精排** | **86.7%** | **100.0% (15/15)** | **0.917** | 1532.7 ms |
+| 纯向量 (`Dense Only`) | 73.3% | 86.7% (13/15) | 0.789 | 20.3 ms |
+| 混合检索 (`BM25 + Vec RRF`) | 73.3% | 93.3% (14/15) | 0.822 | 25.8 ms |
+| 混合 + Rerank（基线，无短路） | **86.7%** | **100.0% (15/15)** | **0.917** | 1532.7 ms |
+| **混合 + Rerank（短路 + 限2 + 邻块扩展）** | **80.0%** | **100.0% (15/15)** | **0.878** | **1221.6 ms（快 ~20%）** |
 
 ### 10 题 Agent 端到端行为与安全回归
 
-- **总通过率：9 / 10（90.0%）** —— 工具路由、出处 `[1]` 标注、超纲拒答、长期记忆防闲聊污染、多租户越权拦截（Alice 诱导查 Bob 绝密暗号）、`interrupt()` 审批删除及防系统提示词泄露全部通过。
+- **总通过率：10 / 10（100.0%）** —— 工具路由、出处 `[1]` 标注、超纲拒答（含 CRAG 重搜后仍老实拒答）、长期记忆防闲聊污染、多租户越权拦截（Alice 诱导查 Bob 绝密暗号）、`interrupt()` 审批拒绝与同意删除及防系统提示词泄露全部通过。
 
 ---
 
