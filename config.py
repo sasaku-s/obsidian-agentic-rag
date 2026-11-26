@@ -27,12 +27,14 @@ INCLUDE_DIRS = [
 
 # 排除纯链接汇总页，避免干扰正文检索
 EXCLUDE_FILES = {"开发名词索引", "索引", "速查索引", "每日总结索引"}
+SUPPORTED_EXTS = {".md", ".txt", ".pdf", ".docx", ".xlsx", ".csv"}
 
 # Chroma 向量库本地持久化目录
 CHROMA_DIR = PROJECT_DIR / "chroma_db"
 
 # 运行时用户数据目录（联网开关 web.json、对话压缩归档 archive/）
 DATA_DIR = PROJECT_DIR / "data"
+UPLOAD_DIR = DATA_DIR / "uploads"
 
 # 本地 Embedding / Rerank 模型缓存目录（可通过 MODEL_CACHE_DIR 复用本机已有缓存）
 MODEL_CACHE_DIR = Path(os.environ.get("MODEL_CACHE_DIR", str(PROJECT_DIR / "models")))

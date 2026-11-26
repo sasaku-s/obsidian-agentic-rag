@@ -26,6 +26,7 @@ from langgraph.graph import MessagesState, START, StateGraph
 from langgraph.prebuilt import InjectedState, ToolNode, tools_condition
 from langgraph.types import Command, interrupt
 
+import exporter
 import webswitch
 import webtools
 from compression import compress_messages, needs_compression
@@ -175,6 +176,28 @@ def fetch_webpage_tool(
     return webtools.fetch_page(url)
 
 
+@tool
+def export_document_tool(
+    title: str,
+    content: str,
+    fmt: str = "docx",
+    user_id: Annotated[str, InjectedState("user_id")] = "",
+) -> str:
+    """
+    将整理好的结构化 Markdown 总结导出为文档文件，供用户下载。
+    参数：
+    - title: 文档标题（简洁明确，不含路径符号）
+    - content: 完整的 Markdown 正文（支持标题、列表、表格、代码块）
+    - fmt: 导出格式，仅支持 "docx"（默认）、"pdf"、"md"
+    仅在用户明确要求导出/生成 Word、PDF 或 Markdown 文件时调用。
+    """
+    info = exporter.export_document(user_id=user_id, title=title, content=content, fmt=fmt)
+    return (
+        f"导出成功！文件名：{info['filename']}（格式：{info['format']}，约 {info['chars']} 字）。"
+        "请告知用户可在左侧边栏「已导出文档」区域点击下载。"
+    )
+
+
 TOOLS = [
     search_obsidian_notes,
     remember_user_fact,
@@ -182,6 +205,7 @@ TOOLS = [
     clear_my_memories,
     web_search_tool,
     fetch_webpage_tool,
+    export_document_tool,
 ]
 
 
@@ -212,7 +236,9 @@ BASE_SYSTEM_PROMPT = (
     "3. 当用户明确要求你记住某条个人信息/偏好时，调用 remember_user_fact；"
     "需要回忆用户背景时，调用 recall_user_facts。\n"
     "4. 表达简洁、务实、直击重点。"
-    "5. 只要用户提出清空全部长期记忆，直接调用 clear_my_memories，由系统弹窗审批，不要自己先口头反问确认。"
+    "5. 只要用户提出清空全部长期记忆，直接调用 clear_my_memories，由系统弹窗审批，不要自己先口头反问确认。\n"
+    "6. 当用户明确要求把总结、复习讲义或笔记整理结果导出为 Word / PDF / Markdown 文档时，"
+    "先检索相关资料并组织好结构化 Markdown 正文，再调用 export_document_tool 生成文件。"
 )
 
 

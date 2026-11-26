@@ -9,6 +9,7 @@
 import hashlib
 import logging
 import re
+from functools import lru_cache
 
 import chromadb
 import jieba
@@ -28,9 +29,12 @@ from config import (
     NOTES_TOP_K,
     RERANK_CANDIDATES,
     RRF_K,
+    SUPPORTED_EXTS,
+    UPLOAD_DIR,
     VAULT_DIR,
 )
 from embedder import embed_docs, embed_query
+from loaders import load_document
 from reranker import rerank_hits
 
 logger = logging.getLogger("rag_agent")
@@ -43,9 +47,15 @@ _BM25_CACHE: dict | None = None
 
 
 # ==================== 【块 1】打开知识库集合（带模型一致性校验） ====================
+@lru_cache(maxsize=1)
+def _get_chroma_client() -> chromadb.PersistentClient:
+    """进程级复用同一个 Chroma 客户端，避免并发冷启动时的初始化竞态。"""
+    return chromadb.PersistentClient(path=str(CHROMA_DIR))
+
+
 def get_notes_collection():
-    """获取或创建存放 Obsidian 笔记的 Chroma 集合。"""
-    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+    """获取或创建存放知识库文档块的 Chroma 集合。"""
+    client = _get_chroma_client()
     col = client.get_or_create_collection(
         name=COLLECTION_NAME,
         metadata={"hnsw:space": "cosine", "embed_model": EMBED_MODEL},
@@ -58,16 +68,7 @@ def get_notes_collection():
     return col
 
 
-# ==================== 【块 2】文本清洗、切块与中英文分词 ====================
-def _strip_frontmatter(text: str) -> str:
-    """去掉 Markdown 顶部的 YAML 属性块（--- ... ---），避免干扰检索。"""
-    if text.startswith("---"):
-        parts = text.split("---", 2)
-        if len(parts) == 3:
-            return parts[2].strip()
-    return text.strip()
-
-
+# ==================== 【块 2】文本切块与中英文分词 ====================
 def _slide_split(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
     """对超过字数上限的单个小节做滑动窗口切块，相邻块保留 overlap 字重叠。"""
     if len(text) <= size:
@@ -83,29 +84,17 @@ def _slide_split(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP
     return pieces
 
 
-def split_note_to_chunks(title: str, raw_text: str) -> list[dict]:
+def split_sections_to_chunks(title: str, sections: list[dict]) -> list[dict]:
     """
-    把一篇 Obsidian 笔记先按二级标题（## ）拆分，过长小节再滑动切块。
+    把 loaders 解析出的标准章节列表（[{"section": ..., "text": ...}]）做滑动窗口切块。
     每块正文前都拼上《标题 · 小节名》，让向量和 BM25 都自带主题上下文。
     """
-    body = _strip_frontmatter(raw_text)
-    sections = re.split(r"(?m)^##\s+", body)
-
     chunks = []
-    for idx, sec in enumerate(sections):
-        sec = sec.strip()
-        if not sec:
+    for sec in sections:
+        sec_title = sec["section"]
+        sec_body = sec["text"].strip()
+        if len(sec_body) < MIN_CHUNK_CHARS:
             continue
-        if idx == 0:
-            sec_title, sec_body = "概览", sec
-        else:
-            lines = sec.splitlines()
-            sec_title = lines[0].strip()
-            sec_body = "\n".join(lines[1:]).strip()
-
-        if sec_title in {"相关", "更新记录"} or len(sec_body) < MIN_CHUNK_CHARS:
-            continue
-
         for sub_text in _slide_split(sec_body):
             chunks.append({
                 "section": sec_title,
@@ -128,14 +117,14 @@ def _tokenize(text: str) -> list[str]:
     return tokens
 
 
-# ==================== 【块 3】增量同步 Obsidian 笔记到 Chroma ====================
+# ==================== 【块 3】增量同步知识库文档到 Chroma ====================
 def sync_obsidian_notes() -> dict:
     """
-    扫描 Obsidian 笔记目录并增量同步：
+    扫描 Obsidian 笔记目录与网页上传目录并增量同步（支持多格式）：
     1. 查库里已有记录的 (source -> file_hash)
-    2. 没改过的笔记直接跳过
-    3. 新增/修改过的笔记：先删旧块再切块 upsert
-    4. 硬盘已删除的笔记：集合差集清理旧块
+    2. 按原始文件字节算 MD5，没改过的文件直接跳过（避免重复解析大 PDF）
+    3. 新增/修改过的文件：调用 loaders.load_document 解析 -> 清旧块 -> 切块 upsert
+    4. 硬盘已删除的文件：集合差集清理旧块
     """
     global _BM25_CACHE
     col = get_notes_collection()
@@ -150,48 +139,66 @@ def sync_obsidian_notes() -> dict:
     current_sources: set[str] = set()
     updated_files = 0
     skipped_files = 0
+    failed_files = 0
 
-    # 如果 VAULT_DIR 下存在配置的分类子目录则按子目录扫描，否则直接扫描整个 VAULT_DIR
+    # 扫描组：(根目录, 扫描子目录列表, source 前缀, 是否过滤 EXCLUDE_FILES)
+    scan_groups = []
     candidate_dirs = [VAULT_DIR / name for name in INCLUDE_DIRS if (VAULT_DIR / name).exists()]
-    scan_dirs = candidate_dirs if candidate_dirs else ([VAULT_DIR] if VAULT_DIR.exists() else [])
+    vault_scan_dirs = candidate_dirs if candidate_dirs else ([VAULT_DIR] if VAULT_DIR.exists() else [])
+    if vault_scan_dirs:
+        scan_groups.append((VAULT_DIR, vault_scan_dirs, "", True))
+    if UPLOAD_DIR.exists():
+        scan_groups.append((UPLOAD_DIR, [UPLOAD_DIR], "uploads/", False))
 
-    for folder in scan_dirs:
-        for md_file in sorted(folder.rglob("*.md")):
-            if md_file.stem in EXCLUDE_FILES:
-                continue
+    for root_dir, folders, prefix, apply_exclude in scan_groups:
+        for folder in folders:
+            for doc_file in sorted(folder.rglob("*")):
+                if not doc_file.is_file() or doc_file.name.startswith("~$"):
+                    continue
+                suffix = doc_file.suffix.lower()
+                if suffix not in SUPPORTED_EXTS:
+                    continue
+                if apply_exclude and doc_file.stem in EXCLUDE_FILES:
+                    continue
 
-            rel_path = md_file.relative_to(VAULT_DIR).as_posix()
-            current_sources.add(rel_path)
+                rel_path = f"{prefix}{doc_file.relative_to(root_dir).as_posix()}"
+                current_sources.add(rel_path)
 
-            raw_text = md_file.read_text(encoding="utf-8-sig")
-            file_hash = hashlib.md5(raw_text.encode("utf-8")).hexdigest()
+                file_hash = hashlib.md5(doc_file.read_bytes()).hexdigest()
+                if rel_path in old_by_source and old_by_source[rel_path]["hash"] == file_hash:
+                    skipped_files += 1
+                    continue
 
-            if rel_path in old_by_source and old_by_source[rel_path]["hash"] == file_hash:
-                skipped_files += 1
-                continue
+                try:
+                    sections = load_document(doc_file)
+                except Exception as exc:
+                    logger.warning("load_document_failed file=%s err=%s", rel_path, exc)
+                    failed_files += 1
+                    continue
 
-            # 改过的笔记先清旧块，防止改短后旧尾巴残留
-            if rel_path in old_by_source:
-                col.delete(ids=old_by_source[rel_path]["ids"])
+                # 解析成功后再清旧块，防止解析失败或改短后残留脏数据
+                if rel_path in old_by_source:
+                    col.delete(ids=old_by_source[rel_path]["ids"])
 
-            pieces = split_note_to_chunks(md_file.stem, raw_text)
-            if not pieces:
-                continue
+                pieces = split_sections_to_chunks(doc_file.stem, sections)
+                if not pieces:
+                    continue
 
-            ids = [f"{rel_path}#c{i}" for i in range(len(pieces))]
-            docs = [p["text"] for p in pieces]
-            metas = [
-                {
-                    "source": rel_path,
-                    "title": md_file.stem,
-                    "section": p["section"],
-                    "chunk_index": i,
-                    "file_hash": file_hash,
-                }
-                for i, p in enumerate(pieces)
-            ]
-            col.upsert(ids=ids, documents=docs, embeddings=embed_docs(docs), metadatas=metas)
-            updated_files += 1
+                ids = [f"{rel_path}#c{i}" for i in range(len(pieces))]
+                docs = [p["text"] for p in pieces]
+                metas = [
+                    {
+                        "source": rel_path,
+                        "title": doc_file.stem,
+                        "section": p["section"],
+                        "chunk_index": i,
+                        "file_hash": file_hash,
+                        "doc_type": suffix,
+                    }
+                    for i, p in enumerate(pieces)
+                ]
+                col.upsert(ids=ids, documents=docs, embeddings=embed_docs(docs), metadatas=metas)
+                updated_files += 1
 
     deleted_sources = set(old_by_source.keys()) - current_sources
     for src in deleted_sources:
@@ -205,6 +212,7 @@ def sync_obsidian_notes() -> dict:
         "updated_files": updated_files,
         "skipped_files": skipped_files,
         "deleted_files": len(deleted_sources),
+        "failed_files": failed_files,
         "total_chunks": col.count(),
     }
 

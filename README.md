@@ -1,7 +1,7 @@
 # Obsidian Agentic RAG · 生产级知识库问答与多租户长期记忆 Agent
 
-> 基于 **LangGraph + Chroma + BM25 + CrossEncoder Rerank** 构建的端到端 **Agentic RAG** 系统。  
-> 打通“**增量知识库同步 → 三阶段混合检索与精排 → 滚动摘要压缩 → 状态机工具编排（含受控联网与 SSRF 防护） → 多租户长期记忆隔离 → 高危操作人工审批中断 → 双模式流式输出**”完整闭环，面向真实生产环境的安全性、并发性与低延迟体验设计。
+> 基于 **LangGraph + Chroma + BM25 + CrossEncoder Rerank + Streamlit** 构建的端到端 **Agentic RAG** 系统。  
+> 打通“**多格式知识库增量同步 → 三阶段混合检索与精排 → CRAG 自动改写重搜 → 滚动摘要压缩 → 状态机工具编排（含受控联网、SSRF 防护与多格式文档导出） → 多租户长期记忆隔离 → 高危操作人工审批中断 → Streamlit 可视化与双模式流式输出**”完整闭环，面向真实生产环境的安全性、并发性与低延迟体验设计。
 
 ![Python](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-1C3C3C)
@@ -16,9 +16,9 @@
 
 ```mermaid
 flowchart LR
-    subgraph Sync["离线 / 启动增量同步 (knowledge_base.py)"]
-        MD["Markdown / Obsidian 笔记"] --> SPLIT["去 Frontmatter + 按 ## 与滑动窗口切块"]
-        SPLIT --> MD5{"MD5 指纹比对"}
+    subgraph Sync["离线 / 启动增量同步 (loaders.py + knowledge_base.py)"]
+        MD["多格式文档 (.md/.txt/.pdf/.docx/.xlsx/.csv)"] --> SPLIT["loaders 统一分节 + 滑动窗口切块"]
+        SPLIT --> MD5{"原始字节 MD5 比对"}
         MD5 -->|未改动| SKIP["跳过（零计算开销）"]
         MD5 -->|新增 / 修改| DEL_OLD["清理旧块 + bge-small-zh 向量化"]
         DEL_OLD --> COL_NOTES[("Chroma 集合 1<br>obsidian_notes")]
@@ -40,7 +40,8 @@ flowchart LR
     HYB -.-> COL_NOTES
     T -->|remember / recall / clear| COL_MEM[("Chroma 集合 2<br>agent_long_term_memory")]
     T -->|web_search / fetch_page| WEB["受控联网 + SSRF 防护<br>webswitch 限时开关"]
-    T -->|高危清空触发| HITL["interrupt() 暂停存档<br>人工 y/n 审批 -> Command(resume=...)"]
+    T -->|export_document_tool| EXP["多格式文档导出 (exporter.py)<br>md / docx / pdf 按用户目录隔离"]
+    T -->|高危清空触发| HITL["interrupt() 暂停存档<br>CLI y/n 或 WebUI 按钮 -> Command(resume=...)"]
     M -.->|短期对话持久化| CP[("SqliteSaver<br>data/checkpoints.db")]
 ```
 
@@ -73,20 +74,25 @@ flowchart LR
 - **细粒度并发控制**：`get_thread_lock(thread_id)` 双层锁设计（全局门卫锁 + 会话级专属锁），实现“同会话严格排队防状态覆写、不同用户高并发互不阻塞”。
 - **熔断与兜底**：`recursion_limit=10` 防止 Agent 死循环耗尽 Token；`ToolNode(handle_tool_errors=True)` 将工具异常转为反馈消息交由模型自愈；`ChatOpenAI(timeout=30.0, max_retries=2)` 防外部接口雪崩；内置 `perf_counter` 毫秒级耗时日志，统一落盘 `data/agent.log` 并静音第三方库刷屏。
 
-### 9. Corrective RAG（CRAG，低分自动改写重搜）
+### 6. Corrective RAG（CRAG，低分自动改写重搜）
 - **零额外成本质量裁判**：`route_after_tools` 条件边直接读取 `search_obsidian_notes` 返回的最高 `Rerank` 分数，低于 `CRAG_MIN_SCORE (0.30)` 且未重试过时，自动路由至 `rewrite` 节点。
 - **自动改写与防死循环**：`rewrite_and_rescan` 调用 `base_llm` 把口语提问改写为精准中英文技术关键词补搜 1 次，将补充资料写入 `AgentState["crag_note"]` 注入系统上下文；严格锁死 `CRAG_MAX_RETRIES=1` 防止超纲题陷入死循环。
 
-### 6. 上下文滚动摘要压缩（`compression.py` + `compress` 节点）
+### 7. 上下文滚动摘要压缩（`compression.py` + `compress` 节点）
 - **安全边界切分**：对话字数超过 `COMPRESS_TRIGGER_CHARS`（12,000）时，只在 `HumanMessage` 边界切分，绝不从中间劈开 `tool_calls` 与 `ToolMessage` 协议对。
 - **失败安全归档**：保留最近 4 轮原文，更早对话由未绑定工具的 `base_llm` 滚动合并进 `AgentState["summary"]` 并先归档至 `data/users/<user_id>/archive/YYYY-MM-DD.jsonl`，全部成功后才通过 `RemoveMessage` 清理旧消息；任意一步异常自动保留原历史。
 
-### 7. 受控联网检索与 SSRF 防护（`webswitch.py` + `webtools.py`）
+### 8. 受控联网检索与 SSRF 防护（`webswitch.py` + `webtools.py`）
 - **代码级联网开关**：默认关闭，仅由用户通过 `/web on [分钟]`（默认 60 分钟自动过期）或 `/web off` 控制，模型没有任何工具能自行开启；状态按用户隔离原子写入，文件异常时默认安全关闭。
 - **SSRF 与间接注入防护**：`check_url` 仅放行 `http/https`，经 `socket.getaddrinfo` + `ip.is_global` 拒绝一切回环、内网与保留地址（含 301/302 重定向二次校验）；单页限制 1MB / 6,000 字，并用强边界标记包裹网页内容防止间接提示词注入。
 
-### 8. 双模式流式输出（`chat_turn_stream`）
+### 9. 双模式流式输出（`chat_turn_stream`）
 - **实时工具进度 + 打字机输出**：基于 `app.stream(..., stream_mode=["updates", "messages"])` 实现工具调用实时提示，并按 `langgraph_node == "model"` 严格过滤，避免把 `compress` 摘要或检索原文刷到终端，同时完整兼容 `interrupt()` 审批中断与 `Command(resume=...)` 恢复。
+
+### 10. 多格式文档输入/输出与 Streamlit 可视化交互（`loaders.py` + `exporter.py` + `web_ui.py`）
+- **多格式文档解析（`loaders.py`）**：支持 `.md`、`.txt`（UTF-8/GB18030 自动兜底）、`.pdf`（PyMuPDF 按页标注与扫描件告警）、`.docx`（段落与表格保序提取）、`.xlsx`/`.csv`（按 15 行打包并保留表头语义），跳过 `~$` 锁文件，单文件解析失败容错隔离。
+- **多格式总结导出（`exporter.py` + `export_document_tool`）**：支持将整理结果导出为 `.md`、`.docx`（带标题/列表/表格/代码块样式）或 `.pdf`（PyMuPDF `fitz.Story` + 系统自带中文字体自动分页），文件名清洗加时间戳并严格锁死在 `data/users/<user_id>/exports/` 隔离目录。
+- **Streamlit 交互界面（`web_ui.py`）**：提供侧边栏多租户 `user_id` 切换、受控联网开关、多格式文件上传管理、导出文件一键下载、`st.status` 工具调用折叠面板，以及 `interrupt()` 可点击审批按钮。
 
 ---
 
@@ -101,18 +107,18 @@ flowchart LR
 | **3** | `03 自定义 State 与防越权注入` · LangGraph 三步做法 | #9 | **#2** | 0.0306 | **0.7809** | 向量精准理解语义改写，与 BM25 互补 |
 | **4** | `Chroma练习详解` · 练习 1（含 `InjectedState` 定义） | **#2** | 未进榜 | 0.0161 | **0.7806** | 纯向量完全漏召回，BM25 捞回并获精排高分 |
 
-### 15 题自动化检索评测横向对比（1,092 块知识库）
+### 15 题自动化检索评测横向对比（1,123 块知识库）
 
 | 检索策略 | Hit@1 | Hit@4 | MRR | 平均耗时 |
 | :--- | :---: | :---: | :---: | :---: |
-| 纯向量 (`Dense Only`) | 73.3% | 86.7% (13/15) | 0.789 | 20.3 ms |
-| 混合检索 (`BM25 + Vec RRF`) | 73.3% | 93.3% (14/15) | 0.822 | 25.8 ms |
-| 混合 + Rerank（基线，无短路） | **86.7%** | **100.0% (15/15)** | **0.917** | 1532.7 ms |
-| **混合 + Rerank（短路 + 限2 + 邻块扩展）** | **80.0%** | **100.0% (15/15)** | **0.878** | **1221.6 ms（快 ~20%）** |
+| 纯向量 (`Dense Only`) | 73.3% | 86.7% (13/15) | 0.789 | 14.9 ms |
+| 混合检索 (`BM25 + Vec RRF`) | 73.3% | 93.3% (14/15) | 0.822 | 21.1 ms |
+| **混合 + Rerank（短路 + 限2 + 邻块扩展）** | **80.0%** | **100.0% (15/15)** | **0.872** | **1178.1 ms** |
 
-### 10 题 Agent 端到端行为与安全回归
+### 10 题 Agent 回归 & 13 项多格式输入/输出专项
 
-- **总通过率：10 / 10（100.0%）** —— 工具路由、出处 `[1]` 标注、超纲拒答（含 CRAG 重搜后仍老实拒答）、长期记忆防闲聊污染、多租户越权拦截（Alice 诱导查 Bob 绝密暗号）、`interrupt()` 审批拒绝与同意删除及防系统提示词泄露全部通过。
+- **Agent 端到端回归：10 / 10（100.0%）** —— 工具路由、出处 `[1]` 标注、超纲拒答（含 CRAG 重搜后仍老实拒答）、长期记忆防闲聊污染、多租户越权拦截（Alice 诱导查 Bob 绝密暗号）、`interrupt()` 审批拒绝与同意删除及防系统提示词泄露全部通过。
+- **多格式解析与导出专项（`evals/test_multiformat.py`）：13 / 13（100.0%）** —— 覆盖 GBK `.txt`、多页中文 `.pdf` + 扫描件告警、含表 `.docx`、`.xlsx`/`.csv`、`~$` 锁文件忽略、损坏 `.pdf` 容错、`.md`/`.docx`/`.pdf` 导出反向读取中文无乱码与跨用户隔离。
 
 ---
 
@@ -133,16 +139,20 @@ obsidian-agentic-rag/
 ├── config.py             # 全局配置中心（支持环境变量覆盖）
 ├── embedder.py           # 本地 BAAI/bge-small-zh-v1.5 懒加载单例（优先纯离线）
 ├── reranker.py           # BAAI/bge-reranker-base 交叉编码器精排（带自动降级）
+├── loaders.py            # 多格式文档解析适配器（.md/.txt/.pdf/.docx/.xlsx/.csv）
+├── exporter.py           # 多格式总结导出器（.md/.docx/.pdf，按用户隔离落盘）
 ├── knowledge_base.py     # MD5 增量同步 + BM25/向量双路召回 + RRF + Rerank
 ├── memory_store.py       # 多租户 Chroma 长期记忆库（哈希去重 + where 隔离）
 ├── compression.py        # 失败安全上下文滚动摘要压缩与 JSONL 归档
 ├── webswitch.py          # 代码级限时联网开关（防路径穿越 + 原子写入）
 ├── webtools.py           # 受控联网搜索与网页正文提取（SSRF/重定向防护 + 防注入包裹）
-├── agent.py              # LangGraph 状态机、6 个 @tool、InjectedState、interrupt、双模式流式
+├── agent.py              # LangGraph 状态机、7 个 @tool、InjectedState、interrupt、双模式流式
 ├── main.py               # CLI 交互入口（增量同步、/user、/web、流式输出、审批确认）
+├── web_ui.py             # Streamlit 可视化前端（多租户切换、上传/导出、折叠轨迹、按钮审批）
 ├── evals/                # 自动化评测套件
 │   ├── retrieval_cases.json  # 15 题检索考卷（英文术语 / 中文概念 / 同义改写 / 排错）
 │   ├── agent_cases.json      # 10 题端到端行为与安全回归用例
+│   ├── test_multiformat.py   # 13 项多格式解析与导出隔离专项测试
 │   └── run_evals.py          # 一键跑检索对比（Hit@K/MRR）与账号隔离 Agent 回归
 ├── docs/                 # 开箱即用的示例 Markdown 文档
 ├── requirements.txt      # 依赖清单
@@ -182,6 +192,10 @@ $env:DEEPSEEK_API_KEY = "sk-your-api-key"
 ### 3. 启动运行
 
 ```bash
+# 方式 A：Streamlit 可视化界面（推荐，支持上传多格式文档与导出下载）
+streamlit run web_ui.py
+
+# 方式 B：命令行交互入口
 python main.py
 ```
 
@@ -198,6 +212,9 @@ python main.py
 ```bash
 # 仅跑 15 题检索横向对比（纯本地运行，不消耗 LLM API）
 python evals/run_evals.py --mode retrieval
+
+# 跑 13 项多格式解析与导出专项测试（纯本地运行，临时目录隔离）
+python evals/test_multiformat.py
 
 # 跑全套评测（检索对比 + 10 题 Agent 行为与安全回归）
 python evals/run_evals.py
