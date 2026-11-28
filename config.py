@@ -29,8 +29,8 @@ INCLUDE_DIRS = [
 EXCLUDE_FILES = {"开发名词索引", "索引", "速查索引", "每日总结索引"}
 SUPPORTED_EXTS = {".md", ".txt", ".pdf", ".docx", ".xlsx", ".csv"}
 
-# Chroma 向量库本地持久化目录
-CHROMA_DIR = PROJECT_DIR / "chroma_db"
+# Chroma 向量库本地持久化目录（支持通过环境变量 CHROMA_DIR 隔离评测库）
+CHROMA_DIR = Path(os.environ.get("CHROMA_DIR", str(PROJECT_DIR / "chroma_db")))
 
 # 运行时用户数据目录（联网开关 web.json、对话压缩归档 archive/）
 DATA_DIR = PROJECT_DIR / "data"

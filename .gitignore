@@ -13,8 +13,9 @@ venv/
 .env
 *.local
 
-# 评测运行产物
+# 评测运行产物与冻结快照的向量库缓存（文本快照 evals/fixtures/notes/ 保留入库）
 evals/results/
+evals/fixtures/chroma_db/
 
 # 系统与编辑器文件
 .DS_Store

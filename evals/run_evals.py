@@ -15,6 +15,7 @@
 
 import argparse
 import json
+import os
 import sys
 import time
 import uuid
@@ -25,13 +26,23 @@ from langgraph.types import Command
 
 # 把项目根目录加进 sys.path，确保直接运行本脚本时能 import 项目模块
 ROOT = Path(__file__).parent.parent.resolve()
+EVAL_DIR = Path(__file__).parent.resolve()
 sys.path.insert(0, str(ROOT))
+
+# 在导入 agent / knowledge_base 之前预解析 --corpus，确保冻结快照与独立 Chroma 目录生效
+_pre_parser = argparse.ArgumentParser(add_help=False)
+_pre_parser.add_argument("--corpus", choices=["fixture", "live"], default="fixture")
+_pre_args, _ = _pre_parser.parse_known_args()
+if _pre_args.corpus == "fixture":
+    _fixture_notes = EVAL_DIR / "fixtures" / "notes"
+    if _fixture_notes.is_dir():
+        os.environ["KNOWLEDGE_BASE_DIR"] = str(_fixture_notes)
+        os.environ["CHROMA_DIR"] = str(EVAL_DIR / "fixtures" / "chroma_db")
 
 from agent import chat_turn
 from knowledge_base import _search_vector, search_notes, sync_obsidian_notes
 from memory_store import forget_all, get_memory_collection, remember
 
-EVAL_DIR = Path(__file__).parent
 RESULTS_DIR = EVAL_DIR / "results"
 TEST_USERS = ("eval_alice", "eval_bob")
 
@@ -269,15 +280,17 @@ def print_agent_report(report: dict) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Obsidian Agentic RAG 自动化评测脚本")
     parser.add_argument("--mode", choices=["all", "retrieval", "agent"], default="all")
+    parser.add_argument("--corpus", choices=["fixture", "live"], default="fixture", help="fixture=冻结评测快照，live=当前生产知识库")
     parser.add_argument("--only", default="", help="只跑名字或 id 包含该关键词的 Agent 用例")
     args = parser.parse_args()
 
     # 先确保知识库是最新的增量同步状态
     sync_stats = sync_obsidian_notes()
-    print(f"知识库已就绪：共 {sync_stats['total_chunks']} 个知识块（本次更新 {sync_stats['updated_files']} 篇）")
+    print(f"评测语料模式：{args.corpus} | 知识库已就绪：共 {sync_stats['total_chunks']} 个知识块（本次更新 {sync_stats['updated_files']} 篇）")
 
     final_report = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "corpus": args.corpus,
         "total_chunks": sync_stats["total_chunks"],
     }
 
