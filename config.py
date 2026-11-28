@@ -74,3 +74,5 @@ RECURSION_LIMIT = 10         # LangGraph 单轮最多走 10 步，防止模型�
 COMPRESS_TRIGGER_CHARS = 12000  # 历史总字数超过该阈值时触发摘要压缩
 COMPRESS_KEEP_TURNS = 4         # 压缩后保留最近 4 轮完整原文（按用户消息切分）
 SUMMARY_HARD_CAP = 2000         # 摘要正文硬上限，防止摘要自己越滚越大
+TOOL_MASK_MIN_CHARS=300
+

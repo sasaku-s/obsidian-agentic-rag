@@ -8,13 +8,14 @@
 """
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 
-from config import COMPRESS_KEEP_TURNS, COMPRESS_TRIGGER_CHARS, SUMMARY_HARD_CAP
+from config import COMPRESS_KEEP_TURNS, COMPRESS_TRIGGER_CHARS, SUMMARY_HARD_CAP,TOOL_MASK_MIN_CHARS
 
 TOOL_RESULT_PREVIEW = 300  # 拼入对话记录给模型总结时，单条工具结果最多取前 300 字
 
@@ -188,3 +189,54 @@ def save_summary(path: Path, text: str) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
+
+
+# 块5 旧轮次工具输出折叠
+def _extract_tool_sources(text:str) ->list[str]:
+    """从 search_obsidian_notes 的输出抽出出处标题，折叠后模型仍知道之前查过哪些笔记"""
+    seen:list[str]=[]
+    for title in re.findall(r"出处：([^（\n]+)",text):
+        title =title.strip()
+        if title and title not in seen:
+            seen.append(title)
+    return seen[:4]
+
+def mask_old_tool_messages(
+        messages:list,
+        min_chars:int=TOOL_MASK_MIN_CHARS,
+) -> tuple[list,int]:
+    """
+    纯试图层面折叠：只压缩[最后一条用户消息之前]的超长的ToolMessage，返回新消息列表
+    关键约束：
+    1.绝不原地修改原对象，避免污染 LangGraph State和SqliteSaver存档；
+    2.当前轮刚查出来的ToolMessage原样保留，保证当前回答引用准确，不影响CRAG读取Rerank分数。
+    """
+    last_human_idx=-1
+    for i in range(len(messages)-1,-1,-1):
+        if _msg_role(messages[i])=="user":
+            last_human_idx=i
+            break
+    if last_human_idx<=0:
+        return list(messages),0
+    masked: list = []
+    saved_chars = 0
+    for i, msg in enumerate(messages):
+        if i < last_human_idx and isinstance(msg, ToolMessage):
+            raw = msg.content if isinstance(msg.content, str) else json.dumps(msg.content, ensure_ascii=False)
+            if len(raw) >= min_chars:
+                tool_name = msg.name or "tool"
+                sources = _extract_tool_sources(raw)
+                source_hint = f"；命中出处：{' / '.join(sources)}" if sources else ""
+                placeholder = f"[历史工具输出已折叠：{tool_name}，原长 {len(raw)} 字{source_hint}]"
+                masked.append(
+                    ToolMessage(
+                        content=placeholder,
+                        tool_call_id=msg.tool_call_id,
+                        name=msg.name,
+                    )
+                )
+                saved_chars += max(0, len(raw) - len(placeholder))
+                continue
+        masked.append(msg)
+
+    return masked, saved_chars

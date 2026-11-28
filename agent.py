@@ -30,7 +30,7 @@ from langgraph.types import Command, interrupt
 import exporter
 import webswitch
 import webtools
-from compression import compress_messages, needs_compression
+from compression import compress_messages, needs_compression,mask_old_tool_messages
 from config import (
     CRAG_MAX_RETRIES,
     CRAG_MIN_SCORE,
@@ -199,15 +199,19 @@ def export_document_tool(
     )
 
 
-TOOLS = [
+CORE_TOOLS = [
     search_obsidian_notes,
     remember_user_fact,
     recall_user_facts,
     clear_my_memories,
-    web_search_tool,
-    fetch_webpage_tool,
     export_document_tool,
 ]
+WEB_TOOLS = [
+    web_search_tool,
+    fetch_webpage_tool,
+]
+# ToolNode 依然保留全量 TOOLS，只在给模型看的工具说明书层面按开关动态裁剪
+TOOLS = CORE_TOOLS + WEB_TOOLS
 
 
 # ==================== 【块 4】配置大模型 + 动态系统提示词 + 压缩/模型节点 ====================
@@ -222,11 +226,10 @@ def _build_llm():
         timeout=LLM_TIMEOUT,
         max_retries=LLM_MAX_RETRIES,
     )
-    # base_llm 给压缩节点生成纯文本摘要用；bound_llm 绑定了工具说明书给主循环用
-    return base, base.bind_tools(TOOLS)
+    return base, base.bind_tools(CORE_TOOLS), base.bind_tools(TOOLS)
 
 
-base_llm, llm = _build_llm()
+base_llm, llm_core, llm_web = _build_llm()
 
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "system_v2.txt"
 BASE_SYSTEM_PROMPT = PROMPT_PATH.read_text(encoding="utf-8").strip()
@@ -264,7 +267,8 @@ def compress_context(state: AgentState) -> dict:
 
 
 def call_model(state: AgentState) -> dict:
-    """模型节点：静动分离拼装系统提示词（静态前缀 + <runtime_context> 动态块）并裁剪最近消息。"""
+    """模型节点：静动分离拼装系统提示词 + 按联网开关动态选工具集 + 折叠旧轮次工具输出。"""
+    web_enabled = webswitch.is_on(state["user_id"])
     runtime_blocks = [
         f"<web_access_status>\n{webswitch.rules(state['user_id'])}\n</web_access_status>"
     ]
@@ -275,15 +279,23 @@ def call_model(state: AgentState) -> dict:
 
     runtime_xml = "<runtime_context>\n" + "\n\n".join(runtime_blocks) + "\n</runtime_context>"
     system_msg = SystemMessage(content=f"{BASE_SYSTEM_PROMPT}\n\n{runtime_xml}")
+
     recent_messages = state["messages"][-MAX_HISTORY_MESSAGES:]
-    prompt_messages = [system_msg, *recent_messages]
+    visible_messages, saved_chars = mask_old_tool_messages(recent_messages)
+    prompt_messages = [system_msg, *visible_messages]
 
+    active_llm = llm_web if web_enabled else llm_core
     t0 = time.perf_counter()
-    reply = llm.invoke(prompt_messages)
+    reply = active_llm.invoke(prompt_messages)
     cost_ms = (time.perf_counter() - t0) * 1000
-    logger.info("model_called user=%s cost_ms=%.1f", state["user_id"], cost_ms)
+    logger.info(
+        "model_called user=%s web=%s masked_chars=%d cost_ms=%.1f",
+        state["user_id"],
+        web_enabled,
+        saved_chars,
+        cost_ms,
+    )
 
-    # 只返回本步新增的这一条回复，MessagesState 会自动把它追加到 messages 末尾
     return {"messages": [reply]}
 
 
