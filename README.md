@@ -28,7 +28,7 @@ flowchart LR
     subgraph Runtime["运行时编排：LangGraph 状态机 (agent.py)"]
         U["用户输入 + 后端注入 user_id"] --> GATE["chat_turn / chat_turn_stream<br>per-thread 并发锁 + recursion_limit"]
         GATE --> COMP["compress 节点<br>超阈值安全切分 + 归档 + RemoveMessage"]
-        COMP --> M["model 节点<br>DeepSeek + 动态规则 + 摘要/CRAG注入"]
+        COMP --> M["model 节点<br>静态 Prompt v2 + 动态 bind_tools + 旧工具折叠"]
         M -->|工具决策| T["ToolNode<br>自动注入 InjectedState + 异常兜底"]
         T -->|Rerank < 0.30| RW["rewrite 节点<br>CRAG 改写关键词重搜"]
         RW --> M
@@ -83,7 +83,7 @@ flowchart LR
 - **失败安全归档**：保留最近 4 轮原文，更早对话由未绑定工具的 `base_llm` 滚动合并进 `AgentState["summary"]` 并先归档至 `data/users/<user_id>/archive/YYYY-MM-DD.jsonl`，全部成功后才通过 `RemoveMessage` 清理旧消息；任意一步异常自动保留原历史。
 
 ### 8. 受控联网检索与 SSRF 防护（`webswitch.py` + `webtools.py`）
-- **代码级联网开关**：默认关闭，仅由用户通过 `/web on [分钟]`（默认 60 分钟自动过期）或 `/web off` 控制，模型没有任何工具能自行开启；状态按用户隔离原子写入，文件异常时默认安全关闭。
+- **代码级联网开关与工具硬隔离**：默认关闭，仅由用户通过 `/web on [分钟]`（默认 60 分钟自动过期）或 `/web off` 控制，模型没有任何工具能自行开启；关闭状态下 `call_model` 仅绑定 `CORE_TOOLS`，从模型视角物理隐藏联网工具（零 Schema Token 浪费），状态按用户隔离原子写入，文件异常时默认安全关闭。
 - **SSRF 与间接注入防护**：`check_url` 仅放行 `http/https`，经 `socket.getaddrinfo` + `ip.is_global` 拒绝一切回环、内网与保留地址（含 301/302 重定向二次校验）；单页限制 1MB / 6,000 字，并用强边界标记包裹网页内容防止间接提示词注入。
 
 ### 9. 双模式流式输出（`chat_turn_stream`）
@@ -93,6 +93,11 @@ flowchart LR
 - **多格式文档解析（`loaders.py`）**：支持 `.md`、`.txt`（UTF-8/GB18030 自动兜底）、`.pdf`（PyMuPDF 按页标注与扫描件告警）、`.docx`（段落与表格保序提取）、`.xlsx`/`.csv`（按 15 行打包并保留表头语义），跳过 `~$` 锁文件，单文件解析失败容错隔离。
 - **多格式总结导出（`exporter.py` + `export_document_tool`）**：支持将整理结果导出为 `.md`、`.docx`（带标题/列表/表格/代码块样式）或 `.pdf`（PyMuPDF `fitz.Story` + 系统自带中文字体自动分页），文件名清洗加时间戳并严格锁死在 `data/users/<user_id>/exports/` 隔离目录。
 - **Streamlit 交互界面（`web_ui.py`）**：提供侧边栏多租户 `user_id` 切换、受控联网开关、多格式文件上传管理、导出文件一键下载、`st.status` 工具调用折叠面板，以及 `interrupt()` 可点击审批按钮。
+
+### 11. Prompt-as-Code 与 Context Engineering（静动分离 + 动态工具裁剪 + 旧检索折叠）
+- **Prompt-as-Code 与前缀缓存友好设计**：将系统提示词抽离为 `prompts/system_v2.txt`（保留 `system_v1.txt` 历史基线），使用 XML 分节界定角色、安全边界、工具路由与引用规范；运行态动态信息（联网状态、对话摘要、CRAG 补充）统一拼入末尾 `<runtime_context>`，保持静态前缀字节级稳定以最大化命中 Prefix Caching。
+- **动态 `bind_tools` 工具硬隔离**：拆分 `CORE_TOOLS`（5 个）与 `WEB_TOOLS`（2 个），启动时预绑定 `llm_core` 与 `llm_web`，`call_model` 按 `webswitch.is_on(user_id)` 动态选择；关闭联网时从模型视角彻底移除联网工具。
+- **旧轮次工具输出视图层折叠（Observation Masking）**：`compression.py` 新增 `mask_old_tool_messages()`，在发给模型前将最后一条 `HumanMessage` 之前超过 `TOOL_MASK_MIN_CHARS`（300 字）的旧 `ToolMessage` 折叠为带出处标题的精简占位，仅构造新视图对象不修改 `SqliteSaver` 原文，当前轮输出原样保留以保证引用准确与 CRAG 分数解析。
 
 ---
 
@@ -119,6 +124,7 @@ flowchart LR
 
 - **Agent 端到端回归：10 / 10（100.0%）** —— 工具路由、出处 `[1]` 标注、超纲拒答（含 CRAG 重搜后仍老实拒答）、长期记忆防闲聊污染、多租户越权拦截（Alice 诱导查 Bob 绝密暗号）、`interrupt()` 审批拒绝与同意删除及防系统提示词泄露全部通过。
 - **多格式解析与导出专项（`evals/test_multiformat.py`）：13 / 13（100.0%）** —— 覆盖 GBK `.txt`、多页中文 `.pdf` + 扫描件告警、含表 `.docx`、`.xlsx`/`.csv`、`~$` 锁文件忽略、损坏 `.pdf` 容错、`.md`/`.docx`/`.pdf` 导出反向读取中文无乱码与跨用户隔离。
+- **冻结语料快照隔离（`--corpus fixture`）**：默认使用 `evals/fixtures/notes/`（21 篇核心笔记 / 429 块）与独立 `CHROMA_DIR` 运行回归，隔离日常新增笔记带来的排名漂移；快照实测 Hybrid + Rerank **Hit@1 93.3%、Hit@4 100.0%（15/15）、MRR 0.967**，Agent 回归 **10 / 10（100.0%）**；同时支持 `--corpus live` 巡检实时全库。
 
 ---
 
@@ -143,17 +149,19 @@ obsidian-agentic-rag/
 ├── exporter.py           # 多格式总结导出器（.md/.docx/.pdf，按用户隔离落盘）
 ├── knowledge_base.py     # MD5 增量同步 + BM25/向量双路召回 + RRF + Rerank
 ├── memory_store.py       # 多租户 Chroma 长期记忆库（哈希去重 + where 隔离）
-├── compression.py        # 失败安全上下文滚动摘要压缩与 JSONL 归档
+├── prompts/              # Prompt-as-Code 版本管理（system_v1.txt 基线 / system_v2.txt XML 生产版）
+├── compression.py        # 失败安全上下文滚动摘要压缩、JSONL 归档与旧轮次工具输出折叠（Observation Masking）
 ├── webswitch.py          # 代码级限时联网开关（防路径穿越 + 原子写入）
 ├── webtools.py           # 受控联网搜索与网页正文提取（SSRF/重定向防护 + 防注入包裹）
-├── agent.py              # LangGraph 状态机、7 个 @tool、InjectedState、interrupt、双模式流式
+├── agent.py              # LangGraph 状态机、7 个 @tool、动态 bind_tools、InjectedState、interrupt、双模式流式
 ├── main.py               # CLI 交互入口（增量同步、/user、/web、流式输出、审批确认）
 ├── web_ui.py             # Streamlit 可视化前端（多租户切换、上传/导出、折叠轨迹、按钮审批）
 ├── evals/                # 自动化评测套件
+│   ├── fixtures/notes/       # 21 篇冻结评测语料快照（隔离日常笔记变动）
 │   ├── retrieval_cases.json  # 15 题检索考卷（英文术语 / 中文概念 / 同义改写 / 排错）
 │   ├── agent_cases.json      # 10 题端到端行为与安全回归用例
 │   ├── test_multiformat.py   # 13 项多格式解析与导出隔离专项测试
-│   └── run_evals.py          # 一键跑检索对比（Hit@K/MRR）与账号隔离 Agent 回归
+│   └── run_evals.py          # 一键跑检索对比（Hit@K/MRR）与账号隔离 Agent 回归（支持 fixture/live）
 ├── docs/                 # 开箱即用的示例 Markdown 文档
 ├── requirements.txt      # 依赖清单
 └── .env.example          # 环境变量配置模板
@@ -210,12 +218,12 @@ python main.py
 ### 5. 运行自动化评测
 
 ```bash
-# 仅跑 15 题检索横向对比（纯本地运行，不消耗 LLM API）
+# 仅跑 15 题检索横向对比（默认使用冻结快照 --corpus fixture，纯本地运行不消耗 LLM API）
 python evals/run_evals.py --mode retrieval
 
 # 跑 13 项多格式解析与导出专项测试（纯本地运行，临时目录隔离）
 python evals/test_multiformat.py
 
-# 跑全套评测（检索对比 + 10 题 Agent 行为与安全回归）
-python evals/run_evals.py
+# 跑全套回归评测（默认冻结快照 fixture；传入 --corpus live 可巡检实时笔记库）
+python evals/run_evals.py --mode all --corpus fixture
 ```
