@@ -18,45 +18,45 @@
 flowchart TB
     subgraph Sync["平面一：离线 / 启动增量同步 (loaders.py + knowledge_base.py)"]
         SCAN["1. 多源扫描 (Vault + uploads/)<br>.md/.txt/.pdf/.docx/.xlsx/.csv"] --> MD5{"2. 原始字节 MD5<br>比对库内 file_hash"}
-        MD5 -->|指纹未变| SKIP["零开销直接跳过<br>(不触发文档解析器)"]
-        MD5 -->|新增 / 修改| LOAD["3. loaders 统一章节化解析<br>(单文件损坏则告警并保留旧块)"]
+        MD5 -->|指纹未变| SKIP["零开销直接跳过<br>不触发文档解析器"]
+        MD5 -->|新增 / 修改| LOAD["3. loaders 统一章节化解析<br>单文件损坏则告警并保留旧块"]
         LOAD -->|解析成功| CLEAN["4. 先 delete 旧块 ID 防缩容残留<br>再 400字/60重叠滑窗 + bge 归一化编码"]
         CLEAN --> COL_NOTES[("Chroma 集合 1<br>obsidian_notes")]
-        SCAN -.->|扫描收尾差集核对| DIFF["5. old - current 清理已删文件"]
+        SCAN -.->|扫描收尾差集核对| DIFF["5. 差集清理已删文件残留块"]
         DIFF -.-> COL_NOTES
-        COL_NOTES <-->|增删改置空 / 查询时同源懒加载| BM25_MEM[["内存 _BM25_CACHE<br>jieba+BM25 倒排 + by_pos 邻块表"]]
+        COL_NOTES -.->|增删改失效与查询同源懒加载| BM25_MEM["内存 _BM25_CACHE<br>jieba+BM25 倒排 + by_pos 邻块表"]
     end
 
     subgraph Runtime["平面二：LangGraph 有状态编排与上下文工程 (agent.py + compression.py)"]
         U["双交互入口 (CLI / Streamlit)<br>后端注入可信 user_id + thread_id"] --> GATE["chat_turn / chat_turn_stream<br>per-thread 并发锁 + recursion_limit=10"]
-        U -.->|仅用户可写 /web on| SW[("webswitch 限时门禁<br>users/uid/web.json")]
-        GATE --> COMP["compress 节点 (失败安全滚动压缩)<br>超12000字于 HumanMessage 边界切分<br>裸模型总结 -> JSONL归档 -> RemoveMessage"]
-        COMP --> M["model 节点 (call_model)<br>静态 Prompt v2 置顶 + 末尾 runtime_context<br>动态切换 5/7 工具 + 折叠旧轮次超长输出"]
-        SW -.->|门禁1: 动态裁剪 Schema| M
-        M -->|无 tool_calls -> END| OUT["双模式流式总线 (updates + messages)<br>仅放行 model 节点正文 Token + 工具轨迹"]
+        U -.->|仅用户指令可写| SW[("webswitch 限时门禁<br>users/uid/web.json")]
+        GATE --> COMP["compress 节点：失败安全滚动压缩<br>超12000字于 HumanMessage 边界切分<br>裸模型总结 → JSONL归档 → RemoveMessage"]
+        COMP --> M["model 节点：上下文工程三板斧<br>静态 Prompt v2 置顶 + 末尾 runtime_context<br>动态切换 5/7 工具 + 折叠旧轮次超长输出"]
+        SW -.->|门禁1 动态裁剪工具集| M
+        M -->|无工具调用直接结束| OUT["双模式流式总线 (updates + messages)<br>仅放行 model 正文 Token + 工具轨迹"]
         OUT --> U
         M -->|产出 tool_calls| T["tools 节点 (ToolNode)<br>InjectedState 暗注 user_id + 异常转反馈"]
         T --> JUDGE{"route_after_tools<br>读取最高 Rerank 分"}
         JUDGE -->|低于 0.30 且未重试| RW["rewrite 节点 (CRAG)<br>裸模型提炼中英文关键词补搜 1 次<br>结果写入 crag_note"]
         RW --> M
-        JUDGE -->|达标 / 非检索工具 / 已重试| M
+        JUDGE -->|分数达标或已重试| M
     end
 
     subgraph ToolPlane["平面三：受控工具执行域与纵深安全防线"]
-        T -->|search_obsidian_notes| HYB["三阶段混合检索<br>BM25(20)+Vec(20) -> RRF(12)<br>-> 榜首重合短路 / Rerank -> 单源限2 + 前2条±1邻块扩展"]
+        T -->|search_obsidian_notes| HYB["三阶段混合检索<br>BM25(20)+Vec(20) → RRF(12)<br>→ 榜首重合短路 / Rerank → 单源限2 + 前2条邻块扩展"]
         RW -.->|直接调 search_notes 补搜| HYB
         HYB -.-> COL_NOTES
         HYB -.-> BM25_MEM
         T -->|remember / recall| MEM["memory_store.py<br>md5(uid:content) 去重 + 强制 where 隔离"]
         MEM -.-> COL_MEM[("Chroma 集合 2<br>agent_long_term_memory")]
         T -->|clear_my_memories| HITL["interrupt() 冻结现场<br>等待 CLI y/n 或 WebUI 按钮确认"]
-        HITL -.->|Command(resume=bool) 重入唤醒| U
+        HITL -.->|Command resume 重入唤醒| U
         T -->|web_search / fetch_page| WEB["webtools.py 受控公网访问<br>门禁2复核 + DNS级防SSRF + 302复检 + 防注入包裹"]
-        SW -.->|门禁2: 执行前复核到期| WEB
+        SW -.->|门禁2 执行前复核到期| WEB
         T -->|export_document_tool| EXP["exporter.py 多格式隔离导出<br>md / docx / pdf 落盘 users/uid/exports/"]
     end
 
-    GATE <-.->|按 thread_id 全程持久化状态与审批断点| CP[("SqliteSaver<br>data/checkpoints.db")]
+    GATE -.->|按 thread_id 全程持久化状态与审批断点| CP[("SqliteSaver<br>data/checkpoints.db")]
 ```
 
 ---
