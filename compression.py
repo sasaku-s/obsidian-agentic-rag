@@ -206,7 +206,7 @@ def mask_old_tool_messages(
         min_chars:int=TOOL_MASK_MIN_CHARS,
 ) -> tuple[list,int]:
     """
-    纯试图层面折叠：只压缩[最后一条用户消息之前]的超长的ToolMessage，返回新消息列表
+    纯视图层折叠：只压缩[最后一条用户消息之前]的超长的ToolMessage，返回新消息列表
     关键约束：
     1.绝不原地修改原对象，避免污染 LangGraph State和SqliteSaver存档；
     2.当前轮刚查出来的ToolMessage原样保留，保证当前回答引用准确，不影响CRAG读取Rerank分数。

@@ -44,7 +44,7 @@ from config import (
     RECURSION_LIMIT,
 )
 from knowledge_base import search_notes
-from memory_store import forget_all, recall, remember
+from memory_store import forget_all, recall, remember, remember_smart
 
 # ==================== 【块 1】可观测日志配置（写入文件，不刷屏终端） ====================
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -105,10 +105,10 @@ def remember_user_fact(
     kind: str = "fact",
 ) -> str:
     """
-    为当前用户记住一条长期事实或偏好（例如“我在准备 AI Agent 面试”“我喜欢用中文讲解”）。
+    为当前用户记住一条长期事实或偏好（若与已有记忆重复或冲突会自动去重/更新）。
     注意：user_id 由系统自动注入，模型无需也不应填写。
     """
-    return remember(user_id=user_id, content=content, kind=kind)
+    return remember_smart(user_id=user_id, content=content, kind=kind, llm=base_llm)
 
 
 @tool

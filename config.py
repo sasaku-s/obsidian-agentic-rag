@@ -61,6 +61,11 @@ CRAG_MAX_RETRIES = 1         # 单轮最多自动改写重搜 1 次，防止超�
 
 MEMORY_TOP_K = 3             # 每次查长期记忆默认返回最相关的 3 条
 MEMORY_MAX_DISTANCE = 0.55   # 长期记忆余弦距离上限（宁缺毋滥，防无关记忆误导模型）
+MEMORY_CONFLICT_TOP_K = 5         # 写入前最多捞出最相近的 5 条旧记忆做冲突比对
+MEMORY_CONFLICT_MAX_DISTANCE = 0.65
+MEMORY_CONFLICT_TOP_K =5     # 写入前最多捞5条最相近的5条旧记忆做冲突对比
+MEMORY_CONFLICT_MAX_DISTANCE=0.65
+
 
 # ==================== 【块 4】大模型 API 配置 ====================
 LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-chat")

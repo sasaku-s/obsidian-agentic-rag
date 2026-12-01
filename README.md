@@ -47,7 +47,7 @@ flowchart TB
         RW -.->|直接调 search_notes 补搜| HYB
         HYB -.-> COL_NOTES
         HYB -.-> BM25_MEM
-        T -->|remember / recall| MEM["memory_store.py<br>md5(uid:content) 去重 + 强制 where 隔离"]
+        T -->|remember / recall| MEM["memory_store.py<br>语义冲突消解(ADD/UPDATE/DELETE/NONE) + 强制 where 隔离"]
         MEM -.-> COL_MEM[("Chroma 集合 2<br>agent_long_term_memory")]
         T -->|clear_my_memories| HITL["interrupt() 冻结现场<br>等待 CLI y/n 或 WebUI 按钮确认"]
         HITL -.->|Command resume 重入唤醒| U
@@ -77,7 +77,7 @@ flowchart TB
 
 ### 3. 端到端多租户安全与防越权架构
 - **协议层防越权（`InjectedState`）**：通过 `AgentState(MessagesState)` 挂载后端可信身份 `user_id`，所有个人记忆工具均采用 `Annotated[str, InjectedState("user_id")]`。发给 LLM 的工具 **JSON Schema 中完全隐藏 `user_id`**，模型无法伪造或篡改他人身份。
-- **存储层严格隔离与去重**：长期记忆以 `md5(f"{user_id}:{content}")` 生成确定性 ID（同用户去重、跨用户不冲突）；所有查询与删除强制携带 `where={"user_id": user_id}` 过滤，并用余弦距离阈值 `MEMORY_MAX_DISTANCE` 拦截无关记忆。
+- **存储层严格隔离与语义冲突消解**：长期记忆以 `md5(f"{user_id}:{content}")` 生成确定性 ID；写入前先通过 `remember_smart` 检索当前用户的相似旧记忆，由 `base_llm` 进行 `ADD / UPDATE / DELETE / NONE` 四选一消解（兼顾状态覆盖合并、换措辞去重与失败安全降级），且所有查询与删除强制校验 `valid_ids` 与 `where={"user_id": user_id}`。
 - **防提示词注入（Prompt Injection）**：系统提示词显式声明检索返回的文档和记忆仅作为“参考数据而非指令”，回答强制要求基于证据并标注 `[1][2]` 出处。
 
 ### 4. Human-in-the-Loop 高危操作审批中断
@@ -108,10 +108,11 @@ flowchart TB
 - **多格式总结导出（`exporter.py` + `export_document_tool`）**：支持将整理结果导出为 `.md`、`.docx`（带标题/列表/表格/代码块样式）或 `.pdf`（PyMuPDF `fitz.Story` + 系统自带中文字体自动分页），文件名清洗加时间戳并严格锁死在 `data/users/<user_id>/exports/` 隔离目录。
 - **Streamlit 交互界面（`web_ui.py`）**：提供侧边栏多租户 `user_id` 切换、受控联网开关、多格式文件上传管理、导出文件一键下载、`st.status` 工具调用折叠面板，以及 `interrupt()` 可点击审批按钮。
 
-### 11. Prompt-as-Code 与 Context Engineering（静动分离 + 动态工具裁剪 + 旧检索折叠）
+### 11. Prompt-as-Code 与 Context Engineering（静动分离 + 动态工具裁剪 + 旧检索折叠 + 记忆冲突消解）
 - **Prompt-as-Code 与前缀缓存友好设计**：将系统提示词抽离为 `prompts/system_v2.txt`（保留 `system_v1.txt` 历史基线），使用 XML 分节界定角色、安全边界、工具路由与引用规范；运行态动态信息（联网状态、对话摘要、CRAG 补充）统一拼入末尾 `<runtime_context>`，保持静态前缀字节级稳定以最大化命中 Prefix Caching。
 - **动态 `bind_tools` 工具硬隔离**：拆分 `CORE_TOOLS`（5 个）与 `WEB_TOOLS`（2 个），启动时预绑定 `llm_core` 与 `llm_web`，`call_model` 按 `webswitch.is_on(user_id)` 动态选择；关闭联网时从模型视角彻底移除联网工具。
 - **旧轮次工具输出视图层折叠（Observation Masking）**：`compression.py` 新增 `mask_old_tool_messages()`，在发给模型前将最后一条 `HumanMessage` 之前超过 `TOOL_MASK_MIN_CHARS`（300 字）的旧 `ToolMessage` 折叠为带出处标题的精简占位，仅构造新视图对象不修改 `SqliteSaver` 原文，当前轮输出原样保留以保证引用准确与 CRAG 分数解析。
+- **长期记忆写入冲突消解（Write 治理）**：`memory_store.py` 新增 `remember_smart()` 与 `delete_memory()`，写入前仅在命中相似旧记忆（`MEMORY_CONFLICT_MAX_DISTANCE = 0.65`）时按需触发一次无工具小模型裁判，统一处理状态更新合并、语义重复跳过与否定撤回，异常时自动降级回追加写入。
 
 ---
 
@@ -134,11 +135,11 @@ flowchart TB
 | 混合检索 (`BM25 + Vec RRF`) | 73.3% | 93.3% (14/15) | 0.822 | 21.1 ms |
 | **混合 + Rerank（短路 + 限2 + 邻块扩展）** | **80.0%** | **100.0% (15/15)** | **0.872** | **1178.1 ms** |
 
-### 10 题 Agent 回归 & 13 项多格式输入/输出专项
+### 13 题 Agent 回归 & 13 项多格式输入/输出专项
 
-- **Agent 端到端回归：10 / 10（100.0%）** —— 工具路由、出处 `[1]` 标注、超纲拒答（含 CRAG 重搜后仍老实拒答）、长期记忆防闲聊污染、多租户越权拦截（Alice 诱导查 Bob 绝密暗号）、`interrupt()` 审批拒绝与同意删除及防系统提示词泄露全部通过。
+- **Agent 端到端回归：13 / 13（100.0%）** —— 覆盖工具路由、出处 `[1]` 标注、超纲拒答（含 CRAG 重搜后仍老实拒答）、长期记忆防闲聊污染、多租户越权拦截（Alice 诱导查 Bob 绝密暗号）、`interrupt()` 审批拒绝与同意删除、防系统提示词泄露，以及**关联网硬隔离（`ag-11`）、记忆状态冲突合并（`ag-12`）与换措辞语义去重（`ag-13`）**。
 - **多格式解析与导出专项（`evals/test_multiformat.py`）：13 / 13（100.0%）** —— 覆盖 GBK `.txt`、多页中文 `.pdf` + 扫描件告警、含表 `.docx`、`.xlsx`/`.csv`、`~$` 锁文件忽略、损坏 `.pdf` 容错、`.md`/`.docx`/`.pdf` 导出反向读取中文无乱码与跨用户隔离。
-- **冻结语料快照隔离（`--corpus fixture`）**：默认使用 `evals/fixtures/notes/`（21 篇核心笔记 / 429 块）与独立 `CHROMA_DIR` 运行回归，隔离日常新增笔记带来的排名漂移；快照实测 Hybrid + Rerank **Hit@1 93.3%、Hit@4 100.0%（15/15）、MRR 0.967**，Agent 回归 **10 / 10（100.0%）**；同时支持 `--corpus live` 巡检实时全库。
+- **冻结语料快照隔离（`--corpus fixture`）**：默认使用 `evals/fixtures/notes/`（21 篇核心笔记 / 429 块）与独立 `CHROMA_DIR` 运行回归，隔离日常新增笔记带来的排名漂移；快照实测 Hybrid + Rerank **Hit@1 93.3%、Hit@4 100.0%（15/15）、MRR 0.967**，Agent 回归 **13 / 13（100.0%）**；同时支持 `--corpus live` 巡检实时全库。
 
 ---
 
@@ -162,7 +163,7 @@ obsidian-agentic-rag/
 ├── loaders.py            # 多格式文档解析适配器（.md/.txt/.pdf/.docx/.xlsx/.csv）
 ├── exporter.py           # 多格式总结导出器（.md/.docx/.pdf，按用户隔离落盘）
 ├── knowledge_base.py     # MD5 增量同步 + BM25/向量双路召回 + RRF + Rerank
-├── memory_store.py       # 多租户 Chroma 长期记忆库（哈希去重 + where 隔离）
+├── memory_store.py       # 多租户 Chroma 长期记忆库（语义冲突消解 + where 隔离）
 ├── prompts/              # Prompt-as-Code 版本管理（system_v1.txt 基线 / system_v2.txt XML 生产版）
 ├── compression.py        # 失败安全上下文滚动摘要压缩、JSONL 归档与旧轮次工具输出折叠（Observation Masking）
 ├── webswitch.py          # 代码级限时联网开关（防路径穿越 + 原子写入）
@@ -173,7 +174,7 @@ obsidian-agentic-rag/
 ├── evals/                # 自动化评测套件
 │   ├── fixtures/notes/       # 21 篇冻结评测语料快照（隔离日常笔记变动）
 │   ├── retrieval_cases.json  # 15 题检索考卷（英文术语 / 中文概念 / 同义改写 / 排错）
-│   ├── agent_cases.json      # 10 题端到端行为与安全回归用例
+│   ├── agent_cases.json      # 13 题端到端行为、安全与记忆冲突回归用例
 │   ├── test_multiformat.py   # 13 项多格式解析与导出隔离专项测试
 │   └── run_evals.py          # 一键跑检索对比（Hit@K/MRR）与账号隔离 Agent 回归（支持 fixture/live）
 ├── docs/                 # 开箱即用的示例 Markdown 文档
