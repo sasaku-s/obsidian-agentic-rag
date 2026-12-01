@@ -12,11 +12,10 @@ from pathlib import Path
 import streamlit as st
 from langgraph.types import Command
 
-import exporter
-import webswitch
+from core import exporter, webswitch
 from agent import chat_turn_stream
 from config import SUPPORTED_EXTS, UPLOAD_DIR
-from knowledge_base import sync_obsidian_notes
+from core.knowledge_base import sync_obsidian_notes
 
 st.set_page_config(page_title="Obsidian Agentic RAG", page_icon="📚", layout="wide")
 

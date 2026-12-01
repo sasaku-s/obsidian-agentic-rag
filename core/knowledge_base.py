@@ -33,9 +33,9 @@ from config import (
     UPLOAD_DIR,
     VAULT_DIR,
 )
-from embedder import embed_docs, embed_query
-from loaders import load_document
-from reranker import rerank_hits
+from core.embedder import embed_docs, embed_query
+from core.loaders import load_document
+from core.reranker import rerank_hits
 
 logger = logging.getLogger("rag_agent")
 jieba.setLogLevel(logging.WARNING)  # 关掉 jieba 启动时的刷屏日志
@@ -333,35 +333,18 @@ def _expand_neighbors(hits: list[dict], expand_top: int = 2, window: int = 1) ->
     """
     精排后相邻块扩展：只对排最前面的 expand_top 条核心块，
     从内存缓存按 (source, chunk_index ± window) 补齐前后相邻块，防止长代码被腰斩。
+    通过 claimed 集合去重，避免相邻命中切片重复拼接正文。
     """
     index = _get_bm25_index()
     by_pos = index["by_pos"]
     idx_by_id = index["idx_by_id"]
 
-    expanded = []
-    for i, item in enumerate(hits):
-        copied = dict(item)
-        if i < expand_top and item["id"] in idx_by_id:
-            src = item["source"]
-            center = idx_by_id[item["id"]]
-            parts = []
-            for pos in range(center - window, center + window + 1):
-                text = by_pos.get((src, pos))
-                if text:
-                    parts.append(text)
-            if parts:
-                copied["content"] = "\n\n".join(parts)
-        expanded.append(copied)
-    return expanded
-
-def _expand_neighbors(hits: list[dict], expand_top: int = 2, window: int = 1) -> list[dict]:
-    """
-    精排后相邻块扩展：只对排最前面的 expand_top 条核心块，
-    从内存缓存按 (source, chunk_index ± window) 补齐前后相邻块。
-    """
-    index = _get_bm25_index()
-    by_pos = index["by_pos"]
-    idx_by_id = index["idx_by_id"]
+    # 先占住每条命中结果自身的核心切片，保证任何结果都不会被前面结果的扩展掏空
+    claimed: set[tuple[str, int]] = {
+        (h["source"], idx_by_id[h["id"]])
+        for h in hits
+        if h["id"] in idx_by_id
+    }
 
     expanded = []
     for i, item in enumerate(hits):
@@ -372,9 +355,13 @@ def _expand_neighbors(hits: list[dict], expand_top: int = 2, window: int = 1) ->
             center = idx_by_id[item["id"]]
             parts = []
             for pos in range(center - window, center + window + 1):
-                text = by_pos.get((src, pos))
+                key = (src, pos)
+                if pos != center and key in claimed:
+                    continue
+                text = by_pos.get(key)
                 if text:
                     parts.append(text)
+                    claimed.add(key)
             if parts:
                 copied["content"] = "\n\n".join(parts)
         expanded.append(copied)
@@ -456,6 +443,8 @@ def search_notes(
         top_candidates = candidates[:RERANK_CANDIDATES]
         ranked = rerank_hits(query, top_candidates, top_k=len(top_candidates))
         final_hits = _diversify_by_source(ranked, top_k=top_k, max_per_source=2)
+        for h in final_hits:
+            h["short_circuited"] = False
         logger.info(
             "hybrid_search query=%r kw=%d vec=%d rrf=%d -> rerank top=%d",
             query, len(kw_hits), len(vec_hits), len(top_candidates), len(final_hits),
@@ -464,4 +453,6 @@ def search_notes(
     if high_confidence:
         logger.info("hybrid_search query=%r high_confidence shortcut (skip rerank)", query)
     diverse_hits = _diversify_by_source(candidates, top_k=top_k, max_per_source=2)
+    for h in diverse_hits:
+        h["short_circuited"] = high_confidence
     return _expand_neighbors(diverse_hits, expand_top=2, window=1)

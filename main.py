@@ -8,9 +8,9 @@
 
 from langgraph.types import Command
 
-import webswitch
+from core import webswitch
 from agent import chat_turn_stream
-from knowledge_base import sync_obsidian_notes
+from core.knowledge_base import sync_obsidian_notes
 
 
 # ==================== 【块 1】启动时自动增量同步 Obsidian 笔记 ====================

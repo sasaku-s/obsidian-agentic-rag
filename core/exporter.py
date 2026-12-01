@@ -12,7 +12,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-import webswitch
+from core import webswitch
 from config import DATA_DIR
 
 EXPORT_FORMATS = {"md", "docx", "pdf"}

@@ -68,7 +68,7 @@ flowchart TB
 - **双路并行召回**：`jieba` 搜索引擎模式分词 + `BM25Okapi`（Top-20）与 `BAAI/bge-small-zh-v1.5` 归一化余弦向量检索（Top-20）并行执行，共用同一套 `chunk_id`。
 - **RRF 倒数排名融合**：采用 `score += 1 / (60 + rank)` 融合两路名次，彻底规避 BM25 无界正分与余弦距离量纲不同、方向相反的问题。
 - **CrossEncoder 交叉编码器精排与高置信度短路**：对 RRF 产出的前 12 条候选使用 `BAAI/bge-reranker-base` 进行 `(query, chunk)` 交互打分；当 BM25 第 1 名与向量第 1 名恰好命中同一块时自动短路跳过 Rerank（平均耗时降约 20%~25%），精排异常时自动降级回 RRF。
-- **来源多样性控制与精排后相邻块扩展**：`_diversify_by_source` 限制单篇笔记最多占 2 个名额防止长文霸榜；`_expand_neighbors` 在精排后从内存 `O(1)` 缓存为前 2 条核心块补齐前后相邻块（`chunk_index ± 1`），解决长代码块被切半截的问题且不增加 Rerank 耗时。
+- **来源多样性控制与精排后相邻块去重扩展**：`_diversify_by_source` 限制单篇笔记最多占 2 个名额防止长文霸榜；`_expand_neighbors` 在精排后从内存 `O(1)` 缓存为前 2 条核心块补齐前后相邻块（`chunk_index ± 1`），并通过 `claimed` 集合去重避免相邻命中切片重复拼接正文。
 
 ### 2. 零残留 MD5 增量知识库同步
 - **跳过未改动文件**：每块元数据记录文档级 `file_hash`，启动时比对指纹，未修改笔记直接跳过，避免全量重算 Embedding。
@@ -85,11 +85,11 @@ flowchart TB
 
 ### 5. 生产级稳定性与 `SqliteSaver` 持久化
 - **对话状态持久化落盘**：使用 `SqliteSaver`（`data/checkpoints.db`，开启 `check_same_thread=False`）保存按 `thread_id` 隔离的短期对话与审批断点，关闭重启后无缝接续上次会话。
-- **细粒度并发控制**：`get_thread_lock(thread_id)` 双层锁设计（全局门卫锁 + 会话级专属锁），实现“同会话严格排队防状态覆写、不同用户高并发互不阻塞”。
+- **细粒度并发控制**：`get_thread_lock(thread_id)` 双层锁设计（全局门卫锁 + `WeakValueDictionary` 托管的会话级专属锁），实现“同会话严格排队防状态覆写、不同用户高并发互不阻塞”，会话结束后自动回收锁内存。
 - **熔断与兜底**：`recursion_limit=10` 防止 Agent 死循环耗尽 Token；`ToolNode(handle_tool_errors=True)` 将工具异常转为反馈消息交由模型自愈；`ChatOpenAI(timeout=30.0, max_retries=2)` 防外部接口雪崩；内置 `perf_counter` 毫秒级耗时日志，统一落盘 `data/agent.log` 并静音第三方库刷屏。
 
 ### 6. Corrective RAG（CRAG，低分自动改写重搜）
-- **零额外成本质量裁判**：`route_after_tools` 条件边直接读取 `search_obsidian_notes` 返回的最高 `Rerank` 分数，低于 `CRAG_MIN_SCORE (0.30)` 且未重试过时，自动路由至 `rewrite` 节点。
+- **结构化 `artifact` 零耦合裁判**：`search_obsidian_notes` 采用 LangChain `@tool(response_format="content_and_artifact")`，在保留模型可读文本的同时附带结构化 `artifact` 元数据（`max_rerank_score`、`max_rrf_score`、`short_circuited`）。`route_after_tools` 直接读取 `msg.artifact` 判分，彻底摆脱脆弱的正则文本解析，并在 Rerank 降级或零命中时兜底触发改写。
 - **自动改写与防死循环**：`rewrite_and_rescan` 调用 `base_llm` 把口语提问改写为精准中英文技术关键词补搜 1 次，将补充资料写入 `AgentState["crag_note"]` 注入系统上下文；严格锁死 `CRAG_MAX_RETRIES=1` 防止超纲题陷入死循环。
 
 ### 7. 上下文滚动摘要压缩（`compression.py` + `compress` 节点）
@@ -157,29 +157,36 @@ flowchart TB
 
 ```text
 obsidian-agentic-rag/
-├── config.py             # 全局配置中心（支持环境变量覆盖）
-├── embedder.py           # 本地 BAAI/bge-small-zh-v1.5 懒加载单例（优先纯离线）
-├── reranker.py           # BAAI/bge-reranker-base 交叉编码器精排（带自动降级）
-├── loaders.py            # 多格式文档解析适配器（.md/.txt/.pdf/.docx/.xlsx/.csv）
-├── exporter.py           # 多格式总结导出器（.md/.docx/.pdf，按用户隔离落盘）
-├── knowledge_base.py     # MD5 增量同步 + BM25/向量双路召回 + RRF + Rerank
-├── memory_store.py       # 多租户 Chroma 长期记忆库（语义冲突消解 + where 隔离）
-├── prompts/              # Prompt-as-Code 版本管理（system_v1.txt 基线 / system_v2.txt XML 生产版）
-├── compression.py        # 失败安全上下文滚动摘要压缩、JSONL 归档与旧轮次工具输出折叠（Observation Masking）
-├── webswitch.py          # 代码级限时联网开关（防路径穿越 + 原子写入）
-├── webtools.py           # 受控联网搜索与网页正文提取（SSRF/重定向防护 + 防注入包裹）
-├── agent.py              # LangGraph 状态机、7 个 @tool、动态 bind_tools、InjectedState、interrupt、双模式流式
-├── main.py               # CLI 交互入口（增量同步、/user、/web、流式输出、审批确认）
-├── web_ui.py             # Streamlit 可视化前端（多租户切换、上传/导出、折叠轨迹、按钮审批）
-├── evals/                # 自动化评测套件
+├── config.py                 # 全局配置中心（支持环境变量覆盖）
+├── agent.py                  # LangGraph 状态机编排、CRAG 路由、WeakValueDictionary 锁与双模式流式
+├── main.py                   # CLI 交互入口（增量同步、/user、/web、流式输出、审批确认）
+├── web_ui.py                 # Streamlit 可视化前端（多租户切换、上传/导出、折叠轨迹、按钮审批）
+├── core/                     # 底层核心引擎（纯 Python，不耦合 LangGraph）
+│   ├── embedder.py           # 本地 BAAI/bge-small-zh-v1.5 懒加载单例（优先纯离线）
+│   ├── reranker.py           # BAAI/bge-reranker-base 交叉编码器精排（带自动降级）
+│   ├── loaders.py            # 多格式文档解析适配器（.md/.txt/.pdf/.docx/.xlsx/.csv）
+│   ├── exporter.py           # 多格式总结导出器（.md/.docx/.pdf，按用户隔离落盘）
+│   ├── knowledge_base.py     # MD5 增量同步 + BM25/向量双路召回 + RRF + Rerank + 去重邻块扩展
+│   ├── memory_store.py       # 多租户 Chroma 长期记忆库（客户端单例缓存 + 语义冲突消解 + where 隔离）
+│   ├── compression.py        # 失败安全上下文滚动摘要压缩、JSONL 归档与旧轮次工具输出折叠
+│   ├── webswitch.py          # 代码级限时联网开关（防路径穿越 + 原子写入）
+│   └── webtools.py           # 受控联网搜索与网页正文提取（SSRF/重定向防护 + 防注入包裹）
+├── tools/                    # LangChain @tool 适配层（按领域分文件 + __init__.py 总闸）
+│   ├── __init__.py           # build_toolsets(base_llm) 统一汇总并导出 CORE_TOOLS / WEB_TOOLS / TOOLS
+│   ├── notes.py              # search_obsidian_notes（content_and_artifact 结构化路由）
+│   ├── memory.py             # remember_user_fact / recall_user_facts / clear_my_memories
+│   ├── web.py                # web_search_tool / fetch_webpage_tool
+│   └── export.py             # export_document_tool
+├── prompts/                  # Prompt-as-Code 版本管理（system_v1.txt 基线 / system_v2.txt XML 生产版）
+├── evals/                    # 自动化评测套件
 │   ├── fixtures/notes/       # 21 篇冻结评测语料快照（隔离日常笔记变动）
 │   ├── retrieval_cases.json  # 15 题检索考卷（英文术语 / 中文概念 / 同义改写 / 排错）
 │   ├── agent_cases.json      # 13 题端到端行为、安全与记忆冲突回归用例
 │   ├── test_multiformat.py   # 13 项多格式解析与导出隔离专项测试
 │   └── run_evals.py          # 一键跑检索对比（Hit@K/MRR）与账号隔离 Agent 回归（支持 fixture/live）
-├── docs/                 # 开箱即用的示例 Markdown 文档
-├── requirements.txt      # 依赖清单
-└── .env.example          # 环境变量配置模板
+├── docs/                     # 开箱即用的示例 Markdown 文档
+├── requirements.txt          # 依赖清单
+└── .env.example              # 环境变量配置模板
 ```
 
 ---

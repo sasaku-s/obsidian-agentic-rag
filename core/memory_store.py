@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import time
+from functools import lru_cache
 
 import chromadb
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -24,15 +25,20 @@ from config import (
     MEMORY_MAX_DISTANCE,
     MEMORY_TOP_K,
 )
-from embedder import embed_docs, embed_query
+from core.embedder import embed_docs, embed_query
 
 logger = logging.getLogger(__name__)
 COLLECTION_NAME = "agent_long_term_memory"
 
 
 # ==================== 【块 1】打开长期记忆集合 ====================
+@lru_cache(maxsize=4)
+def _get_chroma_client(chroma_path: str):
+    return chromadb.PersistentClient(path=chroma_path)
+
+
 def get_memory_collection():
-    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+    client = _get_chroma_client(str(CHROMA_DIR))
     return client.get_or_create_collection(
         name=COLLECTION_NAME,
         metadata={"hnsw:space": "cosine"},

@@ -12,25 +12,21 @@
 
 import logging
 import os
-import re
 import sqlite3
 import threading
 import time
+import weakref
 from pathlib import Path
-from typing import Annotated
 
 from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
-from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import MessagesState, START, StateGraph
-from langgraph.prebuilt import InjectedState, ToolNode, tools_condition
-from langgraph.types import Command, interrupt
+from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph.types import Command
 
-import exporter
-import webswitch
-import webtools
-from compression import compress_messages, needs_compression,mask_old_tool_messages
+from core import webswitch
+from core.compression import compress_messages, mask_old_tool_messages, needs_compression
 from config import (
     CRAG_MAX_RETRIES,
     CRAG_MIN_SCORE,
@@ -43,8 +39,8 @@ from config import (
     NOTES_TOP_K,
     RECURSION_LIMIT,
 )
-from knowledge_base import search_notes
-from memory_store import forget_all, recall, remember, remember_smart
+from core.knowledge_base import search_notes
+from tools import build_toolsets
 
 # ==================== 【块 1】可观测日志配置（写入文件，不刷屏终端） ====================
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -73,163 +69,25 @@ class AgentState(MessagesState):
     crag_note: str
 
 
-# ==================== 【块 3】定义 4 个工具（连接 Chroma 与 LangGraph 的桥梁） ====================
-@tool
-def search_obsidian_notes(query: str, top_k: int = NOTES_TOP_K) -> str:
-    """
-    检索用户的 Obsidian 学习笔记库（包含 Python、Agent、RAG、Chroma、LangGraph 等笔记）。
-    当用户询问技术概念、代码写法、项目记录或学习笔记里的内容时，必须优先调用此工具。
-    如果第一次没找到理想结果，可以换一个更精准的关键词再调用一次。
-    """
-    hits = search_notes(query=query, top_k=top_k)
-    if not hits:
-        return "在 Obsidian 笔记库中没有找到相关内容。"
-
-    # 给每条结果编上 [1] [2] 序号，并标出混合检索与 Rerank 调试信息，方便核对效果
-    blocks = []
-    for i, h in enumerate(hits, start=1):
-        kw_info = f"关键词#{h['kw_rank']}" if h.get("kw_rank") else "关键词未进榜"
-        vec_info = f"向量#{h['vec_rank']}" if h.get("vec_rank") else "向量未进榜"
-        rerank_info = f"，Rerank={h['rerank_score']}" if "rerank_score" in h else ""
-        blocks.append(
-            f"[{i}] 出处：{h['title']} · {h['section']}（{kw_info}，{vec_info}{rerank_info}）\n"
-            f"{h['content']}"
-        )
-    return "\n\n---\n\n".join(blocks)
-
-
-@tool
-def remember_user_fact(
-    content: str,
-    user_id: Annotated[str, InjectedState("user_id")],
-    kind: str = "fact",
-) -> str:
-    """
-    为当前用户记住一条长期事实或偏好（若与已有记忆重复或冲突会自动去重/更新）。
-    注意：user_id 由系统自动注入，模型无需也不应填写。
-    """
-    return remember_smart(user_id=user_id, content=content, kind=kind, llm=base_llm)
-
-
-@tool
-def recall_user_facts(
-    query: str,
-    user_id: Annotated[str, InjectedState("user_id")],
-) -> str:
-    """
-    按语义检索当前用户的长期记忆（个人背景、偏好、过往约定等）。
-    注意：user_id 由系统自动注入，严格隔离不同用户。
-    """
-    items = recall(user_id=user_id, query=query)
-    if not items:
-        return "没有找到与该问题相关的长期记忆。"
-    lines = [
-        f"- [{m['kind']}] {m['content']}（距离：{m['distance']}）"
-        for m in items
-    ]
-    return "\n".join(lines)
-
-
-@tool
-def clear_my_memories(
-    user_id: Annotated[str, InjectedState("user_id")],
-) -> str:
-    """
-    清空当前登录用户的全部长期记忆（高危操作，执行前会强制暂停等待人工确认,无需口头二次确认，直接调用本工具由系统 interrupt() 弹窗审批）。
-    """
-    # 触发 LangGraph 断点：整张图在这里就地暂停存档，等外部传入 Command(resume=True/False) 再继续
-    approved = interrupt({
-        "action": "clear_my_memories",
-        "user_id": user_id,
-        "message": f"高危操作确认：即将清空用户 [{user_id}] 的全部长期记忆，是否确认？(y/n)",
-    })
-    if not approved:
-        return "用户已取消清空操作，长期记忆保持不变。"
-
-    deleted_count = forget_all(user_id=user_id)
-    return f"已清空用户 {user_id} 的全部长期记忆（共删除 {deleted_count} 条）。"
-
-
-@tool
-def web_search_tool(
-    query: str,
-    user_id: Annotated[str, InjectedState("user_id")],
-) -> str:
-    """
-    在公网搜索资料（仅在用户通过 /web on 开启联网后可用）。
-    适用于本地 Obsidian 笔记查不到或需要最新外部资料的场景。
-    """
-    if not webswitch.is_on(user_id):
-        return webswitch.OFF_MESSAGE
-    return webtools.web_search(query)
-
-
-@tool
-def fetch_webpage_tool(
-    url: str,
-    user_id: Annotated[str, InjectedState("user_id")],
-) -> str:
-    """
-    打开公网网页并提取正文文字（仅在联网开启后可用，内置 SSRF 与内网拦截）。
-    """
-    if not webswitch.is_on(user_id):
-        return webswitch.OFF_MESSAGE
-    return webtools.fetch_page(url)
-
-
-@tool
-def export_document_tool(
-    title: str,
-    content: str,
-    fmt: str = "docx",
-    user_id: Annotated[str, InjectedState("user_id")] = "",
-) -> str:
-    """
-    将整理好的结构化 Markdown 总结导出为文档文件，供用户下载。
-    参数：
-    - title: 文档标题（简洁明确，不含路径符号）
-    - content: 完整的 Markdown 正文（支持标题、列表、表格、代码块）
-    - fmt: 导出格式，仅支持 "docx"（默认）、"pdf"、"md"
-    仅在用户明确要求导出/生成 Word、PDF 或 Markdown 文件时调用。
-    """
-    info = exporter.export_document(user_id=user_id, title=title, content=content, fmt=fmt)
-    return (
-        f"导出成功！文件名：{info['filename']}（格式：{info['format']}，约 {info['chars']} 字）。"
-        "请告知用户可在左侧边栏「已导出文档」区域点击下载。"
-    )
-
-
-CORE_TOOLS = [
-    search_obsidian_notes,
-    remember_user_fact,
-    recall_user_facts,
-    clear_my_memories,
-    export_document_tool,
-]
-WEB_TOOLS = [
-    web_search_tool,
-    fetch_webpage_tool,
-]
-# ToolNode 依然保留全量 TOOLS，只在给模型看的工具说明书层面按开关动态裁剪
-TOOLS = CORE_TOOLS + WEB_TOOLS
-
-
-# ==================== 【块 4】配置大模型 + 动态系统提示词 + 压缩/模型节点 ====================
-def _build_llm():
+# ==================== 【块 3】配置大模型、按领域组装工具集与动态绑定 ====================
+def _build_base_llm():
     api_key = os.environ.get("DEEPSEEK_API_KEY")
     if not api_key:
         raise RuntimeError("未检测到环境变量 DEEPSEEK_API_KEY，请先配置后再运行。")
-    base = ChatOpenAI(
+    return ChatOpenAI(
         model=LLM_MODEL,
         base_url=LLM_BASE_URL,
         api_key=api_key,
         timeout=LLM_TIMEOUT,
         max_retries=LLM_MAX_RETRIES,
     )
-    return base, base.bind_tools(CORE_TOOLS), base.bind_tools(TOOLS)
 
 
-base_llm, llm_core, llm_web = _build_llm()
+base_llm = _build_base_llm()
+# ToolNode 依然保留全量 TOOLS，只在给模型看的工具说明书层面按开关动态裁剪
+CORE_TOOLS, WEB_TOOLS, TOOLS = build_toolsets(base_llm)
+llm_core = base_llm.bind_tools(CORE_TOOLS)
+llm_web = base_llm.bind_tools(TOOLS)
 
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "system_v2.txt"
 BASE_SYSTEM_PROMPT = PROMPT_PATH.read_text(encoding="utf-8").strip()
@@ -300,7 +158,7 @@ def call_model(state: AgentState) -> dict:
 
 
 def route_after_tools(state: AgentState) -> str:
-    """CRAG 裁判：检查刚执行的笔记检索 Rerank 最高分，太低且未重试过则路由去改写重搜。"""
+    """CRAG 裁判：直接读取工具结构化 artifact 元数据，低分或空命中且未重试过则路由去改写重搜。"""
     if state.get("crag_retries", 0) >= CRAG_MAX_RETRIES:
         return "model"
 
@@ -308,9 +166,18 @@ def route_after_tools(state: AgentState) -> str:
         if getattr(msg, "type", "") != "tool":
             break
         if getattr(msg, "name", "") == "search_obsidian_notes":
-            scores = [float(s) for s in re.findall(r"Rerank=(-?\d+\.\d+)", str(msg.content))]
-            if scores and max(scores) < CRAG_MIN_SCORE:
-                return "rewrite"
+            artifact = getattr(msg, "artifact", None)
+            if isinstance(artifact, dict):
+                if artifact.get("short_circuited"):
+                    return "model"
+                max_rerank = artifact.get("max_rerank_score")
+                if max_rerank is not None:
+                    if max_rerank < CRAG_MIN_SCORE:
+                        return "rewrite"
+                elif artifact.get("hit_count", 0) == 0 or (
+                    artifact.get("max_rrf_score") is not None and artifact["max_rrf_score"] < 0.015
+                ):
+                    return "rewrite"
     return "model"
 
 
@@ -365,16 +232,31 @@ checkpointer = SqliteSaver(_CHECKPOINT_CONN)
 app=graph.compile(checkpointer=checkpointer)
 
 # ==================== 【块 6】并发锁 + 生产级对外统一入口 ====================
-_THREAD_LOCKS: dict[str, threading.Lock] = {}
+class _ThreadLock:
+    """可被 WeakValueDictionary 自动回收的线程锁轻量包装（原生 _thread.lock 不支持弱引用）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def __enter__(self):
+        return self._lock.__enter__()
+
+    def __exit__(self, *args):
+        return self._lock.__exit__(*args)
+
+
+_THREAD_LOCKS: weakref.WeakValueDictionary[str, _ThreadLock] = weakref.WeakValueDictionary()
 _LOCKS_GUARD = threading.Lock()
 
 
-def get_thread_lock(thread_id: str) -> threading.Lock:
-    """为每个 thread_id 分配专属锁，保证“同用户排队、不同用户并行”。"""
+def get_thread_lock(thread_id: str) -> _ThreadLock:
+    """为每个 thread_id 分配专属锁，保证“同用户排队、不同用户并行”，空闲后自动释放内存。"""
     with _LOCKS_GUARD:
-        if thread_id not in _THREAD_LOCKS:
-            _THREAD_LOCKS[thread_id] = threading.Lock()
-        return _THREAD_LOCKS[thread_id]
+        lock = _THREAD_LOCKS.get(thread_id)
+        if lock is None:
+            lock = _ThreadLock()
+            _THREAD_LOCKS[thread_id] = lock
+        return lock
 
 
 def chat_turn(user_id: str, thread_id: str, user_input: str | Command) -> dict:

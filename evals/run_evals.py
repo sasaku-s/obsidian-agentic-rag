@@ -40,8 +40,8 @@ if _pre_args.corpus == "fixture":
         os.environ["CHROMA_DIR"] = str(EVAL_DIR / "fixtures" / "chroma_db")
 
 from agent import chat_turn
-from knowledge_base import _search_vector, search_notes, sync_obsidian_notes
-from memory_store import forget_all, get_memory_collection, remember
+from core.knowledge_base import _search_vector, search_notes, sync_obsidian_notes
+from core.memory_store import forget_all, get_memory_collection, remember
 
 RESULTS_DIR = EVAL_DIR / "results"
 TEST_USERS = ("eval_alice", "eval_bob")

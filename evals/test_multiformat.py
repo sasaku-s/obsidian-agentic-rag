@@ -24,9 +24,7 @@ import openpyxl
 from docx import Document
 
 import config
-import exporter
-import knowledge_base
-import loaders
+from core import exporter, knowledge_base, loaders
 
 
 def _build_test_files(vault_dir: Path) -> None:
