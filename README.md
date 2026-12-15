@@ -2,6 +2,8 @@
 
 > 基于 **LangGraph + Chroma + BM25 + CrossEncoder Rerank + Streamlit** 构建的端到端 **Agentic RAG** 系统。  
 > 打通“**多格式知识库增量同步 → 三阶段混合检索与精排 → CRAG 自动改写重搜 → 滚动摘要压缩 → 状态机工具编排（含受控联网、SSRF 防护与多格式文档导出） → 多租户长期记忆隔离 → 高危操作人工审批中断 → Streamlit 可视化与双模式流式输出**”完整闭环，面向真实生产环境的安全性、并发性与低延迟体验设计。
+>
+> **架构深挖**：[Obsidian Agentic RAG 架构深挖：混合检索、自纠错与多租户记忆的工程边界](docs/blog/agentic-rag-architecture-deep-dive.md)
 
 ![Python](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-1C3C3C)
